@@ -25,7 +25,9 @@ PAGE = """<!doctype html><html lang="bn"><head><meta charset="utf-8">
 <title>{title}</title>
 <meta property="og:type" content="website">
 <meta property="og:title" content="{title}">
-<meta property="og:description" content="{desc}">
+<meta name="twitter:title" content="{title}">
+<meta property="og:site_name" content="&#10240;">
+{desc_meta}
 <meta property="og:image" content="{image}">
 <meta name="twitter:card" content="summary_large_image">
 <meta http-equiv="refresh" content="0;url={dest}">
@@ -94,10 +96,16 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     cap = ctx.user_data.get("caption", "")
     lines = cap.splitlines()
-    title = html.escape(lines[0]) if lines else "এখনই দেখুন"
-    desc = html.escape(" ".join(lines[1:])) if len(lines) > 1 else "ক্লিক করে দেখুন"
+    # ক্যাপশন না দিলে কার্ডে কোনো লেখা দেখাবে না (অদৃশ্য ফাঁকা অক্ষর)
+    title = html.escape(lines[0]) if lines else "\u2800"
+    if len(lines) > 1:
+        d = html.escape(" ".join(lines[1:]))
+        desc_meta = (f'<meta property="og:description" content="{d}">\n'
+                     f'<meta name="twitter:description" content="{d}">')
+    else:
+        desc_meta = ""
     page = PAGE.format(
-        title=title, desc=desc,
+        title=title, desc_meta=desc_meta,
         image=f"{BASE}/img/{pid}.jpg",
         dest=html.escape(link, quote=True),
         dest_js=json.dumps(link).replace("<", "\\u003c"),
