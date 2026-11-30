@@ -1,4 +1,4 @@
-import os, json, html, time, secrets, subprocess, asyncio, urllib.request
+import os, json, html, time, secrets, subprocess, asyncio, urllib.request, urllib.parse
 from pathlib import Path
 from telegram import Update
 from telegram.ext import (
@@ -10,6 +10,7 @@ TOKEN = os.environ["BOT_TOKEN"]
 ALLOWED = os.environ.get("ALLOWED_USER_ID", "").strip()      # শুধু আপনার Telegram ID
 OWNER, NAME = os.environ.get("GITHUB_REPOSITORY", "user/repo").split("/")
 BASE = os.environ.get("SITE_BASE") or f"https://{OWNER}.github.io/{NAME}"
+SHORTEN = os.environ.get("SHORTEN", "1") != "0"      # 0 দিলে মুভি লিংক শর্ট হবে না
 RUN_MINUTES = min(int(os.environ.get("RUN_MINUTES") or 240), 340)
 
 DOCS = Path("docs")
@@ -30,7 +31,8 @@ PAGE = """<!doctype html><html lang="bn"><head><meta charset="utf-8">
 {desc_meta}
 <meta property="og:image" content="{image}">
 <meta name="twitter:card" content="summary_large_image">
-<meta http-equiv="refresh" content="0;url={dest}">
+<link rel="canonical" href="{page_url}">
+<meta property="og:url" content="{page_url}">
 <script>location.replace({dest_js});</script>
 </head><body style="margin:0;text-align:center">
 <a href="{dest}"><img src="{image}" style="max-width:100%"></a>
@@ -51,6 +53,26 @@ def git_push(msg):
         except subprocess.CalledProcessError:
             time.sleep(3)
     raise RuntimeError("git push failed")
+
+
+def shorten(url):
+    """মুভি সাইটের লিংক ফ্রি শর্টনার দিয়ে ছোট করে। সব ব্যর্থ হলে আসল লিংকই ফেরত দেয়।"""
+    apis = [
+        "https://is.gd/create.php?format=simple&url=",
+        "https://tinyurl.com/api-create.php?url=",
+        "https://v.gd/create.php?format=simple&url=",
+    ]
+    for api in apis:
+        try:
+            req = urllib.request.Request(
+                api + urllib.parse.quote(url, safe=""),
+                headers={"User-Agent": "Mozilla/5.0"})
+            out = urllib.request.urlopen(req, timeout=10).read().decode().strip()
+            if out.startswith("http"):
+                return out
+        except Exception:
+            continue
+    return url
 
 
 def wait_live(url, tries=36):
@@ -90,6 +112,12 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await m.reply_text("লিংক https:// দিয়ে শুরু হতে হবে, আবার পাঠান")
         return WAIT_LINK
 
+    if SHORTEN:
+        short = await asyncio.to_thread(shorten, link)
+        if short != link:
+            await m.reply_text(f"✂️ শর্ট লিংক: {short}", disable_web_page_preview=True)
+        link = short
+
     pid = secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")
     f = await ctx.bot.get_file(ctx.user_data["file_id"])
     await f.download_to_drive(DOCS / "img" / f"{pid}.jpg")
@@ -104,15 +132,15 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                      f'<meta name="twitter:description" content="{d}">')
     else:
         desc_meta = ""
+    url = f"{BASE}/p/{pid}.html"
     page = PAGE.format(
-        title=title, desc_meta=desc_meta,
+        title=title, desc_meta=desc_meta, page_url=url,
         image=f"{BASE}/img/{pid}.jpg",
         dest=html.escape(link, quote=True),
         dest_js=json.dumps(link).replace("<", "\\u003c"),
     )
     (DOCS / "p" / f"{pid}.html").write_text(page, encoding="utf-8")
 
-    url = f"{BASE}/p/{pid}.html"
     await m.reply_text("⏳ লিংক বানাচ্ছি...")
     await asyncio.to_thread(git_push, f"add {pid}")
     await m.reply_text(url, disable_web_page_preview=True)
