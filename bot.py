@@ -96,8 +96,8 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     cap = ctx.user_data.get("caption", "")
     lines = cap.splitlines()
-    # ক্যাপশন না দিলে কার্ডে কোনো লেখা দেখাবে না (অদৃশ্য ফাঁকা অক্ষর)
-    title = html.escape(lines[0]) if lines else "\u2800"
+    # ক্যাপশন না দিলে কার্ডে "Watch Now" দেখাবে (বদলাতে চাইলে নিচের লেখাটা এডিট করুন)
+    title = html.escape(lines[0]) if lines else "Watch Now"
     if len(lines) > 1:
         d = html.escape(" ".join(lines[1:]))
         desc_meta = (f'<meta property="og:description" content="{d}">\n'
