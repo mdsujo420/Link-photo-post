@@ -35,3 +35,9 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ALLOWED_USER_ID: ${{ secrets.ALLOWED_USER_ID }}
           RUN_MINUTES: ${{ github.event.inputs.minutes }}
+          BKASH_NUMBER: ${{ secrets.BKASH_NUMBER }}
+          NAGAD_NUMBER: ${{ secrets.NAGAD_NUMBER }}
+          BINANCE_PAY_ID: ${{ secrets.BINANCE_PAY_ID }}
+          DOLLAR_RATE: ${{ vars.DOLLAR_RATE }}
+          STARS_15D: ${{ vars.STARS_15D }}
+          STARS_30D: ${{ vars.STARS_30D }}
