@@ -1,25 +1,50 @@
 import os, json, html, time, secrets, subprocess, asyncio, urllib.request, urllib.parse
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from telegram import Update
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice,
+)
 from telegram.ext import (
-    ApplicationBuilder, CommandHandler, MessageHandler,
-    ConversationHandler, ContextTypes, filters,
+    ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler,
+    PreCheckoutQueryHandler, ConversationHandler, ContextTypes, filters,
 )
 
 TOKEN = os.environ["BOT_TOKEN"]
-ALLOWED = os.environ.get("ALLOWED_USER_ID", "").strip()      # শুধু আপনার Telegram ID
+ADMIN_ID = int(os.environ["ALLOWED_USER_ID"])   # অ্যাডমিন = আপনার Telegram ID
 OWNER, NAME = os.environ.get("GITHUB_REPOSITORY", "user/repo").split("/")
 BASE = os.environ.get("SITE_BASE") or f"https://{OWNER}.github.io/{NAME}"
-SHORTEN = os.environ.get("SHORTEN", "1") != "0"      # 0 দিলে মুভি লিংক শর্ট হবে না
+SHORTEN = os.environ.get("SHORTEN") or "own"   # own = নিজের শর্ট লিংক, ext = is.gd/tinyurl, 0 = বন্ধ
 RUN_MINUTES = min(int(os.environ.get("RUN_MINUTES") or 240), 340)
 
-DOCS = Path("docs")
-(DOCS / "p").mkdir(parents=True, exist_ok=True)
-(DOCS / "img").mkdir(parents=True, exist_ok=True)
-(DOCS / ".nojekyll").touch()
+# প্রিমিয়াম প্ল্যান: দিন -> (নাম, ডলার, Telegram Stars সংখ্যা)
+STARS_15 = int(os.environ.get("STARS_15D") or 75)    # প্রায় $1
+STARS_30 = int(os.environ.get("STARS_30D") or 150)   # প্রায় $2
+PLANS = {15: ("১৫ দিন", 1, STARS_15), 30: ("১ মাস", 2, STARS_30)}
+DOLLAR_RATE = float(os.environ.get("DOLLAR_RATE") or 127)   # ১ ডলার = ১২৭ টাকা
 
-USER = filters.User(user_id=int(ALLOWED)) if ALLOWED else filters.ALL
-WAIT_PHOTO, WAIT_LINK = range(2)
+# পেমেন্ট তথ্য (GitHub Secrets থেকে আসে, ফাঁকা থাকলে ওই পদ্ধতি দেখাবে না)
+BKASH = (os.environ.get("BKASH_NUMBER") or "").strip()
+NAGAD = (os.environ.get("NAGAD_NUMBER") or "").strip()
+BINANCE_ID = (os.environ.get("BINANCE_PAY_ID") or "").strip()
+METHODS = {
+    "bkash": ("📱 বিকাশ", BKASH),
+    "nagad": ("📱 নগদ", NAGAD),
+    "binance": ("🟡 Binance Pay", BINANCE_ID),
+}
+
+DOCS = Path("docs")
+DATA = Path("data")
+for d in (DOCS / "p", DOCS / "img", DOCS / "go", DATA):
+    d.mkdir(parents=True, exist_ok=True)
+(DOCS / ".nojekyll").touch()
+LINKS_FILE = DATA / "links.json"
+USERS_FILE = DATA / "users.json"
+if not LINKS_FILE.exists():
+    LINKS_FILE.write_text("{}", encoding="utf-8")
+if not USERS_FILE.exists():
+    USERS_FILE.write_text('{"users": [], "premium": {}}', encoding="utf-8")
+
+WAIT_PHOTO, WAIT_LINK, ADD_TITLE, ADD_URL = range(4)
 
 PAGE = """<!doctype html><html lang="bn"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -38,11 +63,91 @@ PAGE = """<!doctype html><html lang="bn"><head><meta charset="utf-8">
 <a href="{dest}"><img src="{image}" style="max-width:100%"></a>
 </body></html>"""
 
+GO_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="robots" content="noindex">
+<meta http-equiv="refresh" content="0;url={dest}">
+<script>location.replace({dest_js});</script>
+</head><body><a href="{dest}">Continue</a></body></html>"""
 
+
+# ================= ডেটা: ইউজার ও প্রিমিয়াম =================
+def now():
+    return datetime.now(timezone.utc)
+
+
+def load_users():
+    try:
+        d = json.loads(USERS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        d = {}
+    d.setdefault("users", [])
+    d.setdefault("premium", {})
+    return d
+
+
+def save_users(d):
+    USERS_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def premium_until(uid):
+    s = load_users()["premium"].get(str(uid))
+    try:
+        return datetime.fromisoformat(s) if s else None
+    except Exception:
+        return None
+
+
+def is_premium(uid):
+    u = premium_until(uid)
+    return bool(u and u > now())
+
+
+def has_access(uid):
+    return uid == ADMIN_ID or uid in load_users()["users"] or is_premium(uid)
+
+
+def grant_premium(uid, days):
+    d = load_users()
+    cur = premium_until(uid)
+    base = max(now(), cur) if cur else now()
+    new = base + timedelta(days=days)
+    d["premium"][str(uid)] = new.isoformat(timespec="seconds")
+    save_users(d)
+    return new
+
+
+def fmt(dt):
+    return dt.strftime("%d %b %Y") + " (UTC)"
+
+
+# ================= ডেটা: সেভ করা লিংক (প্রতি ইউজারের আলাদা) =================
+def _all_links():
+    try:
+        d = json.loads(LINKS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        d = {}
+    if isinstance(d, list):          # পুরোনো ফরম্যাট -> অ্যাডমিনের লিংক
+        d = {str(ADMIN_ID): d}
+    return d
+
+
+def load_links(uid):
+    return _all_links().get(str(uid), [])
+
+
+def save_links(uid, links):
+    d = _all_links()
+    d[str(uid)] = links
+    LINKS_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+# ================= সাহায্যকারী ফাংশন =================
 def git_push(msg):
-    def run(*a):
-        return subprocess.run(a, check=True, capture_output=True, text=True)
-    run("git", "add", "docs")
+    def run(*a, check=True):
+        return subprocess.run(a, check=check, capture_output=True, text=True)
+    run("git", "add", "docs", "data")
+    if run("git", "diff", "--cached", "--quiet", check=False).returncode == 0:
+        return  # নতুন কিছু নেই
     run("git", "-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com",
         "commit", "-m", msg)
     for _ in range(4):
@@ -56,7 +161,7 @@ def git_push(msg):
 
 
 def shorten(url):
-    """মুভি সাইটের লিংক ফ্রি শর্টনার দিয়ে ছোট করে। সব ব্যর্থ হলে আসল লিংকই ফেরত দেয়।"""
+    """is.gd / tinyurl / v.gd দিয়ে শর্ট করে। সব ব্যর্থ হলে আসল লিংক ফেরত দেয়।"""
     apis = [
         "https://is.gd/create.php?format=simple&url=",
         "https://tinyurl.com/api-create.php?url=",
@@ -75,6 +180,19 @@ def shorten(url):
     return url
 
 
+def make_own_short(link):
+    """নিজের GitHub Pages-এ ছোট রিডাইরেক্ট পেজ বানায়।"""
+    while True:
+        code = secrets.token_urlsafe(3).replace("-", "a").replace("_", "b")
+        path = DOCS / "go" / f"{code}.html"
+        if not path.exists():
+            break
+    path.write_text(GO_PAGE.format(
+        dest=html.escape(link, quote=True),
+        dest_js=json.dumps(link).replace("<", "\\u003c")), encoding="utf-8")
+    return f"{BASE}/go/{code}.html"
+
+
 def wait_live(url, tries=36):
     for _ in range(tries):
         try:
@@ -86,50 +204,453 @@ def wait_live(url, tries=36):
     return False
 
 
+def pick_keyboard(uid):
+    rows = [[InlineKeyboardButton(f"🔗 {l['title'][:40]}", callback_data=f"pick:{i}")]
+            for i, l in enumerate(load_links(uid))]
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+async def ask_link(msg, uid):
+    kb = pick_keyboard(uid)
+    if kb:
+        await msg.reply_text(
+            "এবার লিংক বেছে নিন 👇\nঅথবা নতুন লিংক টাইপ করে পাঠান।\n(নতুন লিংক সেভ করতে /addlink)",
+            reply_markup=kb)
+    else:
+        await msg.reply_text("এবার লিংক পাঠান 🔗\n(লিংক সেভ করে রাখতে /addlink)")
+
+
+def bdt(days):
+    return int(round(PLANS[days][1] * DOLLAR_RATE))
+
+
+def plans_text():
+    return "💎 প্রিমিয়াম প্ল্যান:\n" + "\n".join(
+        f"• {n} — ${usd} (৳{bdt(days)})" for days, (n, usd, _) in PLANS.items())
+
+
+def plans_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        f"{n} — ${usd} (৳{bdt(days)})", callback_data=f"plan:{days}")]
+        for days, (n, usd, _) in PLANS.items()])
+
+
+async def gate(update: Update):
+    """অনুমতি না থাকলে প্রিমিয়ামের প্রস্তাব দেখায়।"""
+    if has_access(update.effective_user.id):
+        return True
+    await update.effective_message.reply_text(
+        "🔒 এই সুবিধা শুধু অনুমোদিত বা প্রিমিয়াম ইউজারদের জন্য।\n\n" + plans_text(),
+        reply_markup=plans_keyboard())
+    return False
+
+
+def admin_only(fn):
+    async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if update.effective_user.id != ADMIN_ID:
+            await update.effective_message.reply_text("⛔ এটা শুধু অ্যাডমিনের জন্য।")
+            return
+        return await fn(update, ctx)
+    return wrapper
+
+
+async def notify(ctx, uid, text):
+    try:
+        await ctx.bot.send_message(uid, text)
+    except Exception:
+        pass
+
+
+# ================= সবার জন্য: /start /myid /status /premium =================
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("ছবি পাঠান 🖼️ (ছবির ক্যাপশনে লিখলে সেটা কার্ডের শিরোনাম হবে)")
-    return WAIT_PHOTO
+    uid = update.effective_user.id
+    if has_access(uid):
+        await update.message.reply_text(
+            "ছবি পাঠান 🖼️\n(ক্যাপশনে লিখলে সেটা কার্ডের শিরোনাম হবে)\n\n"
+            "/addlink - লিংক সেভ করুন\n/links - সেভ করা লিংক দেখুন বা মুছুন\n"
+            "/status - আপনার প্ল্যান\n/premium - প্রিমিয়াম নিন")
+        return WAIT_PHOTO
+    await update.message.reply_text(
+        "👋 স্বাগতম! ছবির সাথে লিংক জুড়ে শেয়ার লিংক বানানোর বট।\n\n"
+        "ব্যবহার করতে প্রিমিয়াম লাগবে।\n\n" + plans_text() +
+        f"\n\n🆔 আপনার ID: {uid}",
+        reply_markup=plans_keyboard())
+    return ConversationHandler.END
 
 
+async def myid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"🆔 আপনার Telegram ID: {update.effective_user.id}")
+
+
+async def status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid == ADMIN_ID:
+        await update.message.reply_text("👑 আপনি অ্যাডমিন। সীমাহীন অ্যাক্সেস।")
+    elif uid in load_users()["users"]:
+        await update.message.reply_text("✅ আপনি অনুমোদিত ইউজার (ফ্রি অ্যাক্সেস)।")
+    elif is_premium(uid):
+        await update.message.reply_text(f"💎 প্রিমিয়াম চালু। মেয়াদ: {fmt(premium_until(uid))} পর্যন্ত।")
+    else:
+        await update.message.reply_text("🔒 আপনার কোনো সক্রিয় প্ল্যান নেই।\n\n" + plans_text(),
+                                        reply_markup=plans_keyboard())
+
+
+async def premium(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(plans_text() + "\n\nপ্ল্যান বেছে নিন 👇",
+                                    reply_markup=plans_keyboard())
+
+
+# ================= পেমেন্ট =================
+async def plan_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    days = int(q.data.split(":")[1])
+    name, usd, stars = PLANS[days]
+    rows = [[InlineKeyboardButton(f"⭐ Telegram Stars ({stars} ⭐) — অটো", callback_data=f"star:{days}")]]
+    for key, (label, value) in METHODS.items():
+        if value:
+            rows.append([InlineKeyboardButton(label, callback_data=f"pay:{key}:{days}")])
+    await q.message.reply_text(
+        f"{name} — ${usd} (৳{bdt(days)})\nপেমেন্টের পদ্ধতি বেছে নিন 👇",
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def star_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    days = int(q.data.split(":")[1])
+    name, usd, stars = PLANS[days]
+    await ctx.bot.send_invoice(
+        chat_id=q.message.chat_id,
+        title=f"প্রিমিয়াম {name}",
+        description=f"{name}-এর প্রিমিয়াম অ্যাক্সেস (${usd})",
+        payload=f"prem:{days}",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(f"প্রিমিয়াম {name}", stars)],
+    )
+
+
+async def precheckout(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.pre_checkout_query.answer(ok=True)
+
+
+async def paid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    p = update.message.successful_payment
+    uid = update.effective_user.id
+    days = int(p.invoice_payload.split(":")[1])
+    new = grant_premium(uid, days)
+    try:
+        await asyncio.to_thread(git_push, f"premium {uid}")
+    except Exception:
+        pass
+    await update.message.reply_text(
+        f"🎉 পেমেন্ট সফল! প্রিমিয়াম চালু, মেয়াদ {fmt(new)} পর্যন্ত।\nএখন ছবি পাঠিয়ে শুরু করুন 🖼️")
+    await notify(ctx, ADMIN_ID,
+                 f"💰 নতুন পেমেন্ট (Stars)\nইউজার: {uid}\nপ্ল্যান: {days} দিন, {p.total_amount} ⭐\n"
+                 f"চার্জ ID: {p.telegram_payment_charge_id}")
+
+
+def pay_instructions(method, days):
+    name, usd, _ = PLANS[days]
+    if method == "binance":
+        body = (f"🟡 Binance Pay — {name}\n\nPay ID: {BINANCE_ID}\nপরিমাণ: {usd} USDT (${usd})\n\n"
+                "Binance অ্যাপে Pay → Send → Pay ID দিয়ে উপরের পরিমাণ পাঠান।\n\n"
+                "পাঠানোর পর Order ID অথবা স্ক্রিনশট এখানে পাঠান।")
+    else:
+        label, number = METHODS[method]
+        body = (f"{label} পেমেন্ট — {name}\n\nনম্বর: {number}\nপরিমাণ: ৳{bdt(days)}\n\n"
+                "টাকা পাঠিয়ে TrxID অথবা স্ক্রিনশট এখানে পাঠান।")
+    return body + ("\n\n✅ অ্যাডমিন যাচাই করে অনুমোদন দিলেই প্রিমিয়াম নিজে থেকে চালু হয়ে যাবে।"
+                   "\nদেরি হলে অ্যাডমিনকে মেসেজ দিন।\n(বাতিল করতে /cancel)")
+
+
+async def pay_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    _, method, days = q.data.split(":")
+    days = int(days)
+    if method not in METHODS or not METHODS[method][1]:
+        await q.message.reply_text("এই পদ্ধতি এখনো চালু হয়নি। অ্যাডমিনকে মেসেজ দিন, পেমেন্ট করার পর আমি অ্যাড করে দেব।")
+        return
+    ctx.user_data["await_proof"] = {"days": days, "method": method}
+    await q.message.reply_text(pay_instructions(method, days))
+
+
+async def send_proof(update: Update, ctx: ContextTypes.DEFAULT_TYPE, info):
+    m = update.message
+    u = update.effective_user
+    days, method = info["days"], info["method"]
+    name, usd, _ = PLANS[days]
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ অনুমোদন", callback_data=f"ap:{u.id}:{days}"),
+        InlineKeyboardButton("❌ বাতিল", callback_data=f"rj:{u.id}"),
+    ]])
+    cap = (f"💳 পেমেন্ট প্রুফ\nইউজার: {u.full_name} (ID {u.id})\n"
+           f"প্ল্যান: {name} — ${usd} (৳{bdt(days)})\nপদ্ধতি: {METHODS[method][0]}")
+    if m.photo:
+        await ctx.bot.send_photo(ADMIN_ID, m.photo[-1].file_id, caption=cap, reply_markup=kb)
+    elif m.document:
+        await ctx.bot.send_document(ADMIN_ID, m.document.file_id, caption=cap, reply_markup=kb)
+    else:
+        await ctx.bot.send_message(ADMIN_ID, cap + f"\nTrxID/Order ID: {m.text.strip()[:200]}", reply_markup=kb)
+    await m.reply_text("✅ পেমেন্টের তথ্য অ্যাডমিনের কাছে পাঠানো হয়েছে। অনুমোদন হলেই চালু হবে, আমি জানিয়ে দেব।\nদেরি হলে অ্যাডমিনকে মেসেজ দিন।")
+
+
+async def proof_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    info = ctx.user_data.pop("await_proof", None)
+    if info:
+        await send_proof(update, ctx, info)
+
+
+async def approve_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if q.from_user.id != ADMIN_ID:
+        return
+    _, uid, days = q.data.split(":")
+    new = grant_premium(int(uid), int(days))
+    try:
+        await asyncio.to_thread(git_push, f"premium {uid}")
+    except Exception:
+        pass
+    await q.edit_message_reply_markup(reply_markup=None)
+    await q.message.reply_text(f"✅ অনুমোদিত: {uid}, {days} দিন, মেয়াদ {fmt(new)}")
+    await notify(ctx, int(uid), f"🎉 প্রিমিয়াম চালু হয়েছে! মেয়াদ {fmt(new)} পর্যন্ত।\nছবি পাঠিয়ে শুরু করুন 🖼️")
+
+
+async def reject_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if q.from_user.id != ADMIN_ID:
+        return
+    uid = int(q.data.split(":")[1])
+    await q.edit_message_reply_markup(reply_markup=None)
+    await q.message.reply_text(f"❌ বাতিল করা হয়েছে: {uid}")
+    await notify(ctx, uid, "❌ আপনার পেমেন্ট যাচাই করা যায়নি। অ্যাডমিনের সাথে যোগাযোগ করুন।")
+
+
+# ================= অ্যাডমিন কমান্ড =================
+ABOUT = """🛠️ কমান্ড তালিকা (শুধু অ্যাডমিন দেখতে পারে)
+
+👑 অ্যাডমিন:
+/about - এই তালিকা
+/adduser ID - ইউজার যোগ (ফ্রি অ্যাক্সেস)
+/removeuser ID - ইউজার সরানো (সব অ্যাক্সেস বন্ধ)
+/users - সব ইউজার ও প্রিমিয়ামের মেয়াদ
+/grant ID দিন - হাতে প্রিমিয়াম দেওয়া (যেমন /grant 123456 15)
+/revoke ID - প্রিমিয়াম বাতিল
+/stop - বট বন্ধ করা
+
+👤 সবার জন্য:
+/start - শুরু ও মেনু
+/myid - নিজের Telegram ID দেখা
+/status - নিজের প্ল্যান দেখা
+/premium - প্রিমিয়াম প্ল্যান ও পেমেন্ট
+
+✅ অনুমোদিত বা প্রিমিয়াম ইউজার:
+ছবি পাঠানো - ছবির লিংক বানানো শুরু
+/addlink - টাইটেলসহ লিংক সেভ করা
+/links - সেভ করা লিংক দেখা ও মোছা
+/cancel - চলমান কাজ বাতিল
+
+💎 প্ল্যান: ১৫ দিন $1 (৳127), ১ মাস $2 (৳254)
+পেমেন্ট: Telegram Stars (অটো), বিকাশ, নগদ, Binance Pay।
+বিকাশ/নগদ/Binance Pay-এ ইউজার TrxID/Order ID বা স্ক্রিনশট পাঠালে আপনার কাছে ✅/❌ বাটন আসে। ✅ চাপলেই প্রিমিয়াম অটো চালু হয়।"""
+
+
+@admin_only
+async def about(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(ABOUT)
+
+
+def _target(ctx):
+    try:
+        return int(ctx.args[0])
+    except Exception:
+        return None
+
+
+@admin_only
+async def adduser(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = _target(ctx)
+    if not uid:
+        await update.message.reply_text("ব্যবহার: /adduser 123456789")
+        return
+    d = load_users()
+    if uid in d["users"]:
+        await update.message.reply_text("এই ইউজার আগেই যোগ করা আছে।")
+        return
+    d["users"].append(uid)
+    save_users(d)
+    await asyncio.to_thread(git_push, f"add user {uid}")
+    await update.message.reply_text(f"✅ ইউজার যোগ হয়েছে: {uid}")
+    await notify(ctx, uid, "✅ আপনাকে বট ব্যবহারের অনুমতি দেওয়া হয়েছে। /start চাপুন।")
+
+
+@admin_only
+async def removeuser(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = _target(ctx)
+    if not uid:
+        await update.message.reply_text("ব্যবহার: /removeuser 123456789")
+        return
+    d = load_users()
+    found = uid in d["users"] or str(uid) in d["premium"]
+    d["users"] = [x for x in d["users"] if x != uid]
+    d["premium"].pop(str(uid), None)
+    save_users(d)
+    await asyncio.to_thread(git_push, f"remove user {uid}")
+    await update.message.reply_text(
+        f"🗑️ ইউজার সরানো হয়েছে: {uid}" if found else "এই ID তালিকায় ছিল না।")
+    if found:
+        await notify(ctx, uid, "⛔ আপনার বট অ্যাক্সেস বন্ধ করা হয়েছে।")
+
+
+@admin_only
+async def users_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    d = load_users()
+    lines = [f"✅ {u} — ফ্রি ইউজার" for u in d["users"]]
+    for u, exp in d["premium"].items():
+        try:
+            dt = datetime.fromisoformat(exp)
+            state = f"মেয়াদ {fmt(dt)}" + ("" if dt > now() else " (শেষ)")
+        except Exception:
+            state = "?"
+        lines.append(f"💎 {u} — প্রিমিয়াম, {state}")
+    await update.message.reply_text("\n".join(lines) if lines else "কোনো ইউজার নেই। /adduser দিয়ে যোগ করুন।")
+
+
+@admin_only
+async def grant_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        uid, days = int(ctx.args[0]), int(ctx.args[1])
+        assert 1 <= days <= 3650
+    except Exception:
+        await update.message.reply_text("ব্যবহার: /grant 123456789 15")
+        return
+    new = grant_premium(uid, days)
+    await asyncio.to_thread(git_push, f"grant {uid}")
+    await update.message.reply_text(f"💎 প্রিমিয়াম দেওয়া হয়েছে: {uid}, মেয়াদ {fmt(new)}")
+    await notify(ctx, uid, f"💎 আপনার প্রিমিয়াম চালু হয়েছে, মেয়াদ {fmt(new)} পর্যন্ত। /start চাপুন।")
+
+
+@admin_only
+async def revoke_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = _target(ctx)
+    if not uid:
+        await update.message.reply_text("ব্যবহার: /revoke 123456789")
+        return
+    d = load_users()
+    had = d["premium"].pop(str(uid), None)
+    save_users(d)
+    await asyncio.to_thread(git_push, f"revoke {uid}")
+    await update.message.reply_text("প্রিমিয়াম বাতিল হয়েছে।" if had else "এই ID-র প্রিমিয়াম ছিল না।")
+
+
+@admin_only
+async def stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🛑 বট বন্ধ হচ্ছে। আবার চালাতে GitHub Actions থেকে Run করুন।")
+    os._exit(0)
+
+
+async def auto_stop(ctx: ContextTypes.DEFAULT_TYPE):
+    await notify(ctx, ADMIN_ID, "⏰ সময় শেষ, বট বন্ধ হচ্ছে। আবার চালাতে Actions থেকে Run করুন।")
+    os._exit(0)
+
+
+async def on_start(app):
+    await app.bot.send_message(
+        ADMIN_ID, f"✅ বট চালু হয়েছে, প্রায় {RUN_MINUTES} মিনিট চলবে।\nসব কমান্ড দেখতে /about")
+
+
+# ================= ছবি -> ছবির লিংক =================
 async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
+    info = ctx.user_data.pop("await_proof", None)
+    if info:                                   # পেমেন্টের স্ক্রিনশট
+        await send_proof(update, ctx, info)
+        return ConversationHandler.END
+    if not await gate(update):
+        return ConversationHandler.END
+
+    uid = update.effective_user.id
     if m.photo:
-        ctx.user_data["file_id"] = m.photo[-1].file_id
+        file_id = m.photo[-1].file_id
     elif m.document and (m.document.mime_type or "").startswith("image/"):
-        ctx.user_data["file_id"] = m.document.file_id
+        file_id = m.document.file_id
     else:
         await m.reply_text("এটা ছবি নয়, ছবি পাঠান")
         return WAIT_PHOTO
+
+    await m.reply_text("⏳ ছবিটা লিংকে রূপান্তর করছি...")
+    pid = secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")
+    try:
+        f = await ctx.bot.get_file(file_id)
+        await f.download_to_drive(DOCS / "img" / f"{pid}.jpg")
+        await asyncio.to_thread(git_push, f"image {pid}")
+    except Exception as e:
+        await m.reply_text(f"⚠️ ছবি সেভ করা যায়নি: {e}\nআবার ছবি পাঠান।")
+        return WAIT_PHOTO
+
+    ctx.user_data["pid"] = pid
     ctx.user_data["caption"] = (m.caption or "").strip()
-    await m.reply_text("এবার লিংক পাঠান 🔗")
+    await m.reply_text(f"🖼️ ছবির লিংক:\n{BASE}/img/{pid}.jpg", disable_web_page_preview=True)
+    await ask_link(m, uid)
     return WAIT_LINK
 
 
+# ================= লিংক নেওয়া, শর্ট করা, জোড়া লাগানো =================
 async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     link = (m.text or "").strip()
     if not link.startswith(("http://", "https://")):
-        await m.reply_text("লিংক https:// দিয়ে শুরু হতে হবে, আবার পাঠান")
+        await m.reply_text("লিংক https:// দিয়ে শুরু হতে হবে, আবার পাঠান বা নিচের বাটন চাপুন")
         return WAIT_LINK
+    return await finish(m, ctx, link)
 
-    if SHORTEN:
+
+async def pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not has_access(q.from_user.id):
+        return WAIT_LINK
+    links = load_links(q.from_user.id)
+    i = int(q.data.split(":")[1])
+    if i >= len(links):
+        await q.message.reply_text("লিংকটা পাওয়া যায়নি, /links দিয়ে দেখুন")
+        return WAIT_LINK
+    await q.message.reply_text(f"✅ বেছেছেন: {links[i]['title']}")
+    return await finish(q.message, ctx, links[i]["url"])
+
+
+async def stale_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    await q.message.reply_text("এই বাটনটা পুরোনো হয়ে গেছে। আবার ছবি পাঠান 🖼️")
+
+
+async def finish(msg, ctx, link):
+    pid = ctx.user_data.get("pid")
+    if not pid:
+        await msg.reply_text("আগে ছবি পাঠান 🖼️")
+        return WAIT_PHOTO
+
+    if SHORTEN == "own":
+        link = make_own_short(link)
+        await msg.reply_text(f"✂️ আপনার নিজের শর্ট লিংক:\n{link}", disable_web_page_preview=True)
+    elif SHORTEN == "ext":
         short = await asyncio.to_thread(shorten, link)
         if short != link:
-            await m.reply_text(f"✂️ শর্ট লিংক: {short}", disable_web_page_preview=True)
+            await msg.reply_text(f"✂️ শর্ট লিংক:\n{short}", disable_web_page_preview=True)
         link = short
 
-    pid = secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")
-    f = await ctx.bot.get_file(ctx.user_data["file_id"])
-    await f.download_to_drive(DOCS / "img" / f"{pid}.jpg")
-
-    cap = ctx.user_data.get("caption", "")
-    lines = cap.splitlines()
-    # ক্যাপশন না দিলে কার্ডে "Watch Now" দেখাবে (বদলাতে চাইলে নিচের লেখাটা এডিট করুন)
-    title = html.escape(lines[0]) if lines else "Watch Now"
+    await msg.reply_text("🧩 ছবির লিংক আর শর্ট লিংক জোড়া লাগাচ্ছি...")
+    lines = ctx.user_data.get("caption", "").splitlines()
+    title = html.escape(lines[0]) if lines else "Watch Now"   # ক্যাপশন না দিলে "Watch Now"
     if len(lines) > 1:
-        d = html.escape(" ".join(lines[1:]))
-        desc_meta = (f'<meta property="og:description" content="{d}">\n'
-                     f'<meta name="twitter:description" content="{d}">')
+        dsc = html.escape(" ".join(lines[1:]))
+        desc_meta = (f'<meta property="og:description" content="{dsc}">\n'
+                     f'<meta name="twitter:description" content="{dsc}">')
     else:
         desc_meta = ""
     url = f"{BASE}/p/{pid}.html"
@@ -140,58 +661,156 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         dest_js=json.dumps(link).replace("<", "\\u003c"),
     )
     (DOCS / "p" / f"{pid}.html").write_text(page, encoding="utf-8")
+    try:
+        await asyncio.to_thread(git_push, f"page {pid}")
+    except Exception as e:
+        await msg.reply_text(f"⚠️ লিংক বানানো যায়নি: {e}")
+        return WAIT_PHOTO
 
-    await m.reply_text("⏳ লিংক বানাচ্ছি...")
-    await asyncio.to_thread(git_push, f"add {pid}")
-    await m.reply_text(url, disable_web_page_preview=True)
-    await m.reply_text("লিংকটা কপি করে যেখানে খুশি পেস্ট করুন। লাইভ হতে ১-২ মিনিট লাগতে পারে, হলে জানাবো।")
+    await msg.reply_text(f"✅ আপনার শেয়ার লিংক:\n{url}", disable_web_page_preview=True)
+    await msg.reply_text("এটা যেখানে খুশি পেস্ট করুন। লাইভ হতে ১-২ মিনিট লাগতে পারে, হলে জানাবো।")
+    ctx.user_data.pop("pid", None)
 
     if await asyncio.to_thread(wait_live, url):
-        await m.reply_text("✅ লিংক লাইভ হয়েছে। আরেকটা করতে ছবি পাঠান।")
+        await msg.reply_text("🟢 লিংক লাইভ হয়েছে। আরেকটা করতে ছবি পাঠান।")
     else:
-        await m.reply_text("⚠️ এখনো লাইভ হয়নি। Pages চালু আছে কিনা দেখুন, আরেকটু পরে চেষ্টা করুন।")
+        await msg.reply_text("⚠️ এখনো লাইভ হয়নি। একটু পরে আবার চেষ্টা করুন।")
     return WAIT_PHOTO
+
+
+# ================= লিংক সেভ করা (/addlink) ও মোছা (/links) =================
+async def add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await gate(update):
+        return ConversationHandler.END
+    await update.message.reply_text("লিংকের টাইটেল লিখুন (যেমন: Avatar মুভি) ✏️")
+    return ADD_TITLE
+
+
+async def add_title(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data["new_title"] = update.message.text.strip()[:60]
+    await update.message.reply_text("এবার লিংকটা পাঠান 🔗")
+    return ADD_URL
+
+
+async def add_url(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    m = update.message
+    uid = update.effective_user.id
+    link = (m.text or "").strip()
+    if not link.startswith(("http://", "https://")):
+        await m.reply_text("লিংক https:// দিয়ে শুরু হতে হবে, আবার পাঠান")
+        return ADD_URL
+    links = load_links(uid)
+    links.append({"title": ctx.user_data.pop("new_title", "লিংক"), "url": link})
+    save_links(uid, links)
+    try:
+        await asyncio.to_thread(git_push, "save link")
+    except Exception as e:
+        await m.reply_text(f"⚠️ লিংক সেভ হয়নি: {e}")
+        return WAIT_PHOTO
+    await m.reply_text(f"✅ সেভ হয়েছে। এখন মোট {len(links)}টা লিংক আছে।")
+    if ctx.user_data.get("pid"):
+        await ask_link(m, uid)
+        return WAIT_LINK
+    await m.reply_text("ছবি পাঠান 🖼️")
+    return WAIT_PHOTO
+
+
+async def links_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await gate(update):
+        return
+    links = load_links(update.effective_user.id)
+    if not links:
+        await update.message.reply_text("কোনো লিংক সেভ নেই। /addlink দিয়ে যোগ করুন।")
+        return
+    text = "\n\n".join(f"{i+1}. {l['title']}\n{l['url']}" for i, l in enumerate(links))
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+        f"❌ {i+1}. {l['title'][:30]}", callback_data=f"del:{i}")] for i, l in enumerate(links)])
+    await update.message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+async def delete_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = q.from_user.id
+    if not has_access(uid):
+        return
+    links = load_links(uid)
+    i = int(q.data.split(":")[1])
+    if i >= len(links):
+        await q.message.reply_text("লিংকটা আগেই মোছা হয়েছে। /links দিয়ে আবার দেখুন।")
+        return
+    gone = links.pop(i)
+    save_links(uid, links)
+    try:
+        await asyncio.to_thread(git_push, "delete link")
+    except Exception as e:
+        await q.message.reply_text(f"⚠️ মোছা যায়নি: {e}")
+        return
+    await q.message.reply_text(f"🗑️ মুছে ফেলা হয়েছে: {gone['title']}\nতালিকা দেখতে /links")
 
 
 async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.clear()
     await update.message.reply_text("বাতিল। নতুন করতে ছবি পাঠান।")
-    return ConversationHandler.END
-
-
-async def stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🛑 বট বন্ধ হচ্ছে। আবার চালাতে GitHub Actions থেকে Run করুন।")
-    os._exit(0)
-
-
-async def auto_stop(ctx: ContextTypes.DEFAULT_TYPE):
-    if ALLOWED:
-        await ctx.bot.send_message(int(ALLOWED), "⏰ সময় শেষ, বট বন্ধ হচ্ছে। আবার চালাতে Actions থেকে Run করুন।")
-    os._exit(0)
-
-
-async def on_start(app):
-    if ALLOWED:
-        await app.bot.send_message(
-            int(ALLOWED), f"✅ বট চালু হয়েছে, প্রায় {RUN_MINUTES} মিনিট চলবে। ছবি পাঠান।")
+    return WAIT_PHOTO if has_access(update.effective_user.id) else ConversationHandler.END
 
 
 def main():
     app = ApplicationBuilder().token(TOKEN).post_init(on_start).build()
     app.job_queue.run_once(auto_stop, RUN_MINUTES * 60)
+
+    photo = filters.PHOTO | filters.Document.IMAGE
+    text = filters.TEXT & ~filters.COMMAND
+
+    # অ্যাডমিন
+    app.add_handler(CommandHandler("about", about))
+    app.add_handler(CommandHandler("adduser", adduser))
+    app.add_handler(CommandHandler("removeuser", removeuser))
+    app.add_handler(CommandHandler("users", users_cmd))
+    app.add_handler(CommandHandler("grant", grant_cmd))
+    app.add_handler(CommandHandler("revoke", revoke_cmd))
+    app.add_handler(CommandHandler("stop", stop))
+    app.add_handler(CallbackQueryHandler(approve_cb, pattern=r"^ap:"))
+    app.add_handler(CallbackQueryHandler(reject_cb, pattern=r"^rj:"))
+
+    # সবার জন্য ও পেমেন্ট
+    app.add_handler(CommandHandler("myid", myid))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("premium", premium))
+    app.add_handler(CommandHandler("links", links_cmd))
+    app.add_handler(CallbackQueryHandler(plan_cb, pattern=r"^plan:"))
+    app.add_handler(CallbackQueryHandler(star_cb, pattern=r"^star:"))
+    app.add_handler(CallbackQueryHandler(pay_cb, pattern=r"^pay:"))
+    app.add_handler(CallbackQueryHandler(delete_cb, pattern=r"^del:"))
+    app.add_handler(PreCheckoutQueryHandler(precheckout))
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, paid))
+
     conv = ConversationHandler(
         entry_points=[
-            CommandHandler("start", start, filters=USER),
-            MessageHandler((filters.PHOTO | filters.Document.IMAGE) & USER, got_photo),
+            CommandHandler("start", start),
+            CommandHandler("addlink", add_start),
+            MessageHandler(photo, got_photo),
         ],
         states={
-            WAIT_PHOTO: [MessageHandler((filters.PHOTO | filters.Document.IMAGE) & USER, got_photo)],
-            WAIT_LINK: [MessageHandler(filters.TEXT & ~filters.COMMAND & USER, got_link)],
+            WAIT_PHOTO: [MessageHandler(photo, got_photo)],
+            WAIT_LINK: [
+                CallbackQueryHandler(pick, pattern=r"^pick:"),
+                MessageHandler(text, got_link),
+                MessageHandler(photo, got_photo),
+            ],
+            ADD_TITLE: [MessageHandler(text, add_title)],
+            ADD_URL: [MessageHandler(text, add_url)],
         },
-        fallbacks=[CommandHandler("cancel", cancel, filters=USER)],
+        fallbacks=[
+            CommandHandler("cancel", cancel),
+            CommandHandler("addlink", add_start),
+            CommandHandler("start", start),
+        ],
     )
-    app.add_handler(CommandHandler("stop", stop, filters=USER))
     app.add_handler(conv)
+    app.add_handler(CommandHandler("cancel", cancel))   # কথোপকথনের বাইরেও কাজ করবে
+    app.add_handler(MessageHandler(text, proof_text))     # পেমেন্টের TrxID/TXID লেখা
+    app.add_handler(CallbackQueryHandler(stale_pick, pattern=r"^pick:"))
     app.run_polling()
 
 
