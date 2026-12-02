@@ -1,8 +1,9 @@
-import os, json, html, time, secrets, subprocess, asyncio, urllib.request, urllib.parse
+import os, re, json, html, time, secrets, subprocess, asyncio, urllib.request, urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice,
+    ReplyKeyboardMarkup, BotCommand,
 )
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler,
@@ -351,6 +352,35 @@ def plan_line(uid):
     return f"ফ্রি ট্রায়াল: {days_left(uid)} দিন বাকি, আজ বাকি {r}টা লিংক (দিনে {FREE_DAILY}টা)"
 
 
+# ================= নিচের মেনু বাটন (অ্যাডমিন কমান্ড বাদে) =================
+B_NEW = "🖼️ নতুন লিংক বানান"
+B_NEW_L = B_NEW + " 💎"
+B_SAVE = "➕ লিংক সেভ করুন"
+B_SAVE_L = B_SAVE + " 💎"
+B_LINKS = "🔗 আমার লিংক"
+B_TITLE = "✏️ নিজের শিরোনাম"
+B_TITLE_L = B_TITLE + " 💎"
+B_PLAN = "📊 আমার প্ল্যান"
+B_PREM = "💎 প্রিমিয়াম নিন"
+B_ID = "🆔 আমার ID"
+B_SUP = "📩 সাপোর্ট"
+ALL_BUTTONS = [B_NEW, B_NEW_L, B_SAVE, B_SAVE_L, B_LINKS, B_TITLE, B_TITLE_L, B_PLAN, B_PREM, B_ID, B_SUP]
+MENU_FILTER = filters.Regex("^(?:" + "|".join(re.escape(b) for b in ALL_BUTTONS) + ")$")
+
+
+def menu_kb(uid):
+    """ইউজারের অবস্থা অনুযায়ী বাটন সাজায়। সীমা শেষ বা প্রিমিয়াম-ফিচারে 💎 চিহ্ন থাকে।"""
+    r = remaining(uid)
+    new = B_NEW if (r is None or r > 0) else B_NEW_L
+    locked_save = (not is_full(uid)) and (not trial_active(uid) or len(load_links(uid)) >= FREE_LINKS)
+    save = B_SAVE_L if locked_save else B_SAVE
+    title = B_TITLE if is_full(uid) else B_TITLE_L
+    return ReplyKeyboardMarkup(
+        [[new], [save, B_LINKS], [title], [B_PLAN, B_PREM], [B_ID, B_SUP]],
+        resize_keyboard=True, is_persistent=True,
+        input_field_placeholder="ছবি পাঠান বা বাটন চাপুন")
+
+
 def admin_only(fn):
     async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if update.effective_user.id != ADMIN_ID:
@@ -374,12 +404,46 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "ছবি পাঠান 🖼️\n(ক্যাপশনে লিখলে সেটা কার্ডের শিরোনাম হবে)\n\n"
         f"আপনার প্ল্যান: {plan_line(uid)}\n\n"
-        "/addlink - লিংক সেভ করুন\n/links - সেভ করা লিংক দেখুন বা মুছুন\n"
-        "/status - আপনার প্ল্যান\n/premium - প্রিমিয়াম নিন (সীমাহীন)\n/myid - আপনার ID")
+        "নিচের বাটন থেকে বেছে নিন 👇\n💎 চিহ্ন মানে প্রিমিয়াম লাগবে বা ফ্রি সীমা শেষ।",
+        reply_markup=menu_kb(uid))
     if remaining(uid) is not None:
         await update.message.reply_text("💎 সীমাহীন ব্যবহার চাইলে:\n\n" + plans_text(),
                                         reply_markup=plans_keyboard())
     return WAIT_PHOTO
+
+
+async def menu_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    t = update.message.text
+    uid = update.effective_user.id
+    if t in (B_NEW, B_NEW_L):
+        if not await gate(update):
+            return ConversationHandler.END
+        ctx.user_data.pop("pid", None)
+        await update.message.reply_text(
+            "ছবি পাঠান 🖼️\n(ছবির ক্যাপশনে নিজের শিরোনাম লেখা শুধু প্রিমিয়ামে 💎)",
+            reply_markup=menu_kb(uid))
+        return WAIT_PHOTO
+    if t in (B_SAVE, B_SAVE_L):
+        return await add_start(update, ctx)
+    if t == B_LINKS:
+        await links_cmd(update, ctx)
+        return
+    if t in (B_TITLE, B_TITLE_L):
+        if is_full(uid):
+            await update.message.reply_text("✏️ ছবি পাঠানোর সময় ক্যাপশনে শিরোনাম লিখুন, কার্ডে সেটাই দেখাবে।")
+        else:
+            await update.message.reply_text(
+                "💎 নিজের শিরোনাম শুধু প্রিমিয়াম ইউজারদের জন্য। ফ্রিতে কার্ডে \"Watch Now\" বসে।\n\n"
+                + plans_text(), reply_markup=plans_keyboard())
+        return
+    if t == B_PLAN:
+        await status(update, ctx)
+    elif t == B_PREM:
+        await premium(update, ctx)
+    elif t == B_ID:
+        await myid(update, ctx)
+    elif t == B_SUP:
+        await update.message.reply_text(f"📩 সাপোর্ট ও পেমেন্টের পর যোগাযোগ: {ADMIN_USERNAME}")
 
 
 async def myid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -548,7 +612,7 @@ ABOUT = """🛠️ কমান্ড তালিকা (শুধু অ্য
 /revoke ID - প্রিমিয়াম বাতিল
 /stop - বট বন্ধ করা
 
-👤 সবার জন্য:
+👤 সবার জন্য (নিচে বাটন আকারেও থাকে, সীমা শেষ বা প্রিমিয়াম ফিচারে 💎 চিহ্ন):
 /start - শুরু ও মেনু
 /myid - নিজের Telegram ID দেখা
 /status - নিজের প্ল্যান দেখা
@@ -666,6 +730,18 @@ async def auto_stop(ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_start(app):
+    try:
+        await app.bot.set_my_commands([
+            BotCommand("start", "শুরু ও মেনু"),
+            BotCommand("addlink", "লিংক সেভ করুন"),
+            BotCommand("links", "সেভ করা লিংক"),
+            BotCommand("status", "আমার প্ল্যান"),
+            BotCommand("premium", "প্রিমিয়াম নিন"),
+            BotCommand("myid", "আমার ID"),
+            BotCommand("cancel", "বাতিল"),
+        ])
+    except Exception:
+        pass
     await app.bot.send_message(
         ADMIN_ID, f"✅ বট চালু হয়েছে, প্রায় {RUN_MINUTES} মিনিট চলবে।\nসব কমান্ড দেখতে /about")
 
@@ -753,7 +829,11 @@ async def finish(msg, ctx, link):
         link = short
 
     await msg.reply_text("🧩 ছবির লিংক আর শর্ট লিংক জোড়া লাগাচ্ছি...")
+    uid = ctx.user_data.get("uid", 0)
     lines = ctx.user_data.get("caption", "").splitlines()
+    had_caption = bool(lines)
+    if not is_full(uid):
+        lines = []                       # নিজের শিরোনাম শুধু প্রিমিয়ামে 💎
     title = html.escape(lines[0]) if lines else "Watch Now"   # ক্যাপশন না দিলে "Watch Now"
     if len(lines) > 1:
         dsc = html.escape(" ".join(lines[1:]))
@@ -781,8 +861,11 @@ async def finish(msg, ctx, link):
         return WAIT_PHOTO
 
     await msg.reply_text(f"✅ আপনার শেয়ার লিংক:\n{url}", disable_web_page_preview=True)
-    await msg.reply_text("এটা যেখানে খুশি পেস্ট করুন। লাইভ হতে ১-২ মিনিট লাগতে পারে, হলে জানাবো।")
     ctx.user_data.pop("pid", None)
+    await msg.reply_text("এটা যেখানে খুশি পেস্ট করুন। লাইভ হতে ১-২ মিনিট লাগতে পারে, হলে জানাবো।",
+                         reply_markup=menu_kb(uid))
+    if had_caption and not is_full(uid):
+        await msg.reply_text("ℹ️ নিজের শিরোনাম 💎 শুধু প্রিমিয়ামে। ফ্রিতে কার্ডে \"Watch Now\" বসেছে।")
     r = remaining(uid)
     if r is not None:
         await msg.reply_text(f"🆓 আজ আর {r}টা ফ্রি লিংক বাকি। সীমাহীন চাইলে /premium")
@@ -912,19 +995,21 @@ def main():
 
     conv = ConversationHandler(
         entry_points=[
+            MessageHandler(MENU_FILTER, menu_router),
             CommandHandler("start", start),
             CommandHandler("addlink", add_start),
             MessageHandler(photo, got_photo),
         ],
         states={
-            WAIT_PHOTO: [MessageHandler(photo, got_photo)],
+            WAIT_PHOTO: [MessageHandler(MENU_FILTER, menu_router), MessageHandler(photo, got_photo)],
             WAIT_LINK: [
+                MessageHandler(MENU_FILTER, menu_router),
                 CallbackQueryHandler(pick, pattern=r"^pick:"),
                 MessageHandler(text, got_link),
                 MessageHandler(photo, got_photo),
             ],
-            ADD_TITLE: [MessageHandler(text, add_title)],
-            ADD_URL: [MessageHandler(text, add_url)],
+            ADD_TITLE: [MessageHandler(MENU_FILTER, menu_router), MessageHandler(text, add_title)],
+            ADD_URL: [MessageHandler(MENU_FILTER, menu_router), MessageHandler(text, add_url)],
         },
         fallbacks=[
             CommandHandler("cancel", cancel),
