@@ -22,6 +22,13 @@ STARS_30 = int(os.environ.get("STARS_30D") or 150)   # প্রায় $2
 PLANS = {15: ("১৫ দিন", 1, STARS_15), 30: ("১ মাস", 2, STARS_30)}
 DOLLAR_RATE = float(os.environ.get("DOLLAR_RATE") or 127)   # ১ ডলার = ১২৭ টাকা
 
+ADMIN_USERNAME = (os.environ.get("ADMIN_USERNAME") or "@md_sujon_420").strip()   # পেমেন্টের পর যোগাযোগ
+
+# ফ্রি ইউজারদের সীমা
+FREE_DAILY = int(os.environ.get("FREE_DAILY") or 5)    # দিনে কতটা শেয়ার লিংক বানাতে পারবে
+FREE_LINKS = int(os.environ.get("FREE_LINKS") or 1)    # সর্বোচ্চ কতটা লিংক সেভ রাখতে পারবে
+FREE_DAYS = int(os.environ.get("FREE_DAYS") or 7)      # ফ্রি ট্রায়াল কত দিনের
+
 # পেমেন্ট তথ্য (GitHub Secrets থেকে আসে, ফাঁকা থাকলে ওই পদ্ধতি দেখাবে না)
 BKASH = (os.environ.get("BKASH_NUMBER") or "").strip()
 NAGAD = (os.environ.get("NAGAD_NUMBER") or "").strip()
@@ -41,6 +48,9 @@ LINKS_FILE = DATA / "links.json"
 USERS_FILE = DATA / "users.json"
 if not LINKS_FILE.exists():
     LINKS_FILE.write_text("{}", encoding="utf-8")
+USAGE_FILE = DATA / "usage.json"
+if not USAGE_FILE.exists():
+    USAGE_FILE.write_text("{}", encoding="utf-8")
 if not USERS_FILE.exists():
     USERS_FILE.write_text('{"users": [], "premium": {}}', encoding="utf-8")
 
@@ -102,8 +112,79 @@ def is_premium(uid):
     return bool(u and u > now())
 
 
-def has_access(uid):
+def is_full(uid):
+    """অ্যাডমিন, যোগ করা ইউজার বা প্রিমিয়াম = সীমাহীন।"""
     return uid == ADMIN_ID or uid in load_users()["users"] or is_premium(uid)
+
+
+def has_access(uid):
+    return True   # সবাই ব্যবহার করতে পারে, সীমা আলাদাভাবে দেখা হয়
+
+
+def today():
+    return now().strftime("%Y-%m-%d")
+
+
+def _usage():
+    try:
+        return json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def used_today(uid):
+    d = _usage().get(str(uid))
+    return d["count"] if d and d.get("date") == today() and "count" in d else 0
+
+
+def add_usage(uid, delta):
+    d = _usage()
+    rec = d.get(str(uid)) or {}
+    rec["count"] = max(0, used_today(uid) + delta)
+    rec["date"] = today()
+    d[str(uid)] = rec
+    USAGE_FILE.write_text(json.dumps(d), encoding="utf-8")
+
+
+def ensure_trial(uid):
+    """প্রথমবার ব্যবহারে ফ্রি ট্রায়াল শুরু করে। নতুন হলে True।"""
+    if is_full(uid):
+        return False
+    d = _usage()
+    rec = d.get(str(uid)) or {}
+    if rec.get("first"):
+        return False
+    rec["first"] = now().isoformat(timespec="seconds")
+    d[str(uid)] = rec
+    USAGE_FILE.write_text(json.dumps(d), encoding="utf-8")
+    return True
+
+
+def trial_end(uid):
+    s = (_usage().get(str(uid)) or {}).get("first")
+    try:
+        return datetime.fromisoformat(s) + timedelta(days=FREE_DAYS) if s else None
+    except Exception:
+        return None
+
+
+def trial_active(uid):
+    e = trial_end(uid)
+    return e is None or now() < e
+
+
+def days_left(uid):
+    e = trial_end(uid)
+    return FREE_DAYS if e is None else max(0, int((e - now()).total_seconds() // 86400) + 1)
+
+
+def remaining(uid):
+    """সীমাহীন হলে None, নইলে আজ বাকি কয়টা (ট্রায়াল শেষ হলে ০)।"""
+    if is_full(uid):
+        return None
+    if not trial_active(uid):
+        return 0
+    return max(0, FREE_DAILY - used_today(uid))
 
 
 def grant_premium(uid, days):
@@ -226,7 +307,8 @@ def bdt(days):
 
 def plans_text():
     return "💎 প্রিমিয়াম প্ল্যান:\n" + "\n".join(
-        f"• {n} — ${usd} (৳{bdt(days)})" for days, (n, usd, _) in PLANS.items())
+        f"• {n} — ${usd} (৳{bdt(days)})" for days, (n, usd, _) in PLANS.items()
+    ) + f"\n\n📩 পেমেন্টের পর যোগাযোগ: {ADMIN_USERNAME}"
 
 
 def plans_keyboard():
@@ -235,14 +317,38 @@ def plans_keyboard():
         for days, (n, usd, _) in PLANS.items()])
 
 
+async def save_trial(uid):
+    if ensure_trial(uid):
+        try:
+            await asyncio.to_thread(git_push, f"trial {uid}")
+        except Exception:
+            pass
+
+
 async def gate(update: Update):
-    """অনুমতি না থাকলে প্রিমিয়ামের প্রস্তাব দেখায়।"""
-    if has_access(update.effective_user.id):
+    """ট্রায়াল শেষ বা দৈনিক সীমা শেষ হলে প্রিমিয়ামের প্রস্তাব দেখায়।"""
+    uid = update.effective_user.id
+    await save_trial(uid)
+    r = remaining(uid)
+    if r is None or r > 0:
         return True
-    await update.effective_message.reply_text(
-        "🔒 এই সুবিধা শুধু অনুমোদিত বা প্রিমিয়াম ইউজারদের জন্য।\n\n" + plans_text(),
-        reply_markup=plans_keyboard())
+    if not trial_active(uid):
+        text = f"⏳ আপনার {FREE_DAYS} দিনের ফ্রি ট্রায়াল শেষ। চালিয়ে যেতে প্রিমিয়াম নিন।"
+    else:
+        text = (f"⏳ আজকের ফ্রি সীমা ({FREE_DAILY}টা) শেষ। কাল আবার পাবেন, "
+                "অথবা প্রিমিয়াম নিয়ে সীমাহীন ব্যবহার করুন।")
+    await update.effective_message.reply_text(text + "\n\n" + plans_text(),
+                                              reply_markup=plans_keyboard())
     return False
+
+
+def plan_line(uid):
+    r = remaining(uid)
+    if r is None:
+        return "সীমাহীন ✅"
+    if not trial_active(uid):
+        return f"ফ্রি ট্রায়াল ({FREE_DAYS} দিন) শেষ"
+    return f"ফ্রি ট্রায়াল: {days_left(uid)} দিন বাকি, আজ বাকি {r}টা লিংক (দিনে {FREE_DAILY}টা)"
 
 
 def admin_only(fn):
@@ -264,18 +370,16 @@ async def notify(ctx, uid, text):
 # ================= সবার জন্য: /start /myid /status /premium =================
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    if has_access(uid):
-        await update.message.reply_text(
-            "ছবি পাঠান 🖼️\n(ক্যাপশনে লিখলে সেটা কার্ডের শিরোনাম হবে)\n\n"
-            "/addlink - লিংক সেভ করুন\n/links - সেভ করা লিংক দেখুন বা মুছুন\n"
-            "/status - আপনার প্ল্যান\n/premium - প্রিমিয়াম নিন")
-        return WAIT_PHOTO
+    await save_trial(uid)
     await update.message.reply_text(
-        "👋 স্বাগতম! ছবির সাথে লিংক জুড়ে শেয়ার লিংক বানানোর বট।\n\n"
-        "ব্যবহার করতে প্রিমিয়াম লাগবে।\n\n" + plans_text() +
-        f"\n\n🆔 আপনার ID: {uid}",
-        reply_markup=plans_keyboard())
-    return ConversationHandler.END
+        "ছবি পাঠান 🖼️\n(ক্যাপশনে লিখলে সেটা কার্ডের শিরোনাম হবে)\n\n"
+        f"আপনার প্ল্যান: {plan_line(uid)}\n\n"
+        "/addlink - লিংক সেভ করুন\n/links - সেভ করা লিংক দেখুন বা মুছুন\n"
+        "/status - আপনার প্ল্যান\n/premium - প্রিমিয়াম নিন (সীমাহীন)\n/myid - আপনার ID")
+    if remaining(uid) is not None:
+        await update.message.reply_text("💎 সীমাহীন ব্যবহার চাইলে:\n\n" + plans_text(),
+                                        reply_markup=plans_keyboard())
+    return WAIT_PHOTO
 
 
 async def myid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -287,12 +391,14 @@ async def status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if uid == ADMIN_ID:
         await update.message.reply_text("👑 আপনি অ্যাডমিন। সীমাহীন অ্যাক্সেস।")
     elif uid in load_users()["users"]:
-        await update.message.reply_text("✅ আপনি অনুমোদিত ইউজার (ফ্রি অ্যাক্সেস)।")
+        await update.message.reply_text("✅ আপনি অনুমোদিত ইউজার (সীমাহীন অ্যাক্সেস)।")
     elif is_premium(uid):
         await update.message.reply_text(f"💎 প্রিমিয়াম চালু। মেয়াদ: {fmt(premium_until(uid))} পর্যন্ত।")
     else:
-        await update.message.reply_text("🔒 আপনার কোনো সক্রিয় প্ল্যান নেই।\n\n" + plans_text(),
-                                        reply_markup=plans_keyboard())
+        await save_trial(uid)
+        await update.message.reply_text(
+            f"🆓 {plan_line(uid)}\nসর্বোচ্চ {FREE_LINKS}টা লিংক সেভ রাখা যায়।\n\n"
+            "সীমাহীন চাইলে 👇\n\n" + plans_text(), reply_markup=plans_keyboard())
 
 
 async def premium(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -362,7 +468,7 @@ def pay_instructions(method, days):
         body = (f"{label} পেমেন্ট — {name}\n\nনম্বর: {number}\nপরিমাণ: ৳{bdt(days)}\n\n"
                 "টাকা পাঠিয়ে TrxID অথবা স্ক্রিনশট এখানে পাঠান।")
     return body + ("\n\n✅ অ্যাডমিন যাচাই করে অনুমোদন দিলেই প্রিমিয়াম নিজে থেকে চালু হয়ে যাবে।"
-                   "\nদেরি হলে অ্যাডমিনকে মেসেজ দিন।\n(বাতিল করতে /cancel)")
+                   f"\nপেমেন্টের পর অ্যাডমিনকে মেসেজ দিন: {ADMIN_USERNAME}\n(বাতিল করতে /cancel)")
 
 
 async def pay_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -371,7 +477,7 @@ async def pay_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _, method, days = q.data.split(":")
     days = int(days)
     if method not in METHODS or not METHODS[method][1]:
-        await q.message.reply_text("এই পদ্ধতি এখনো চালু হয়নি। অ্যাডমিনকে মেসেজ দিন, পেমেন্ট করার পর আমি অ্যাড করে দেব।")
+        await q.message.reply_text(f"এই পদ্ধতি এখনো চালু হয়নি। অ্যাডমিনকে মেসেজ দিন: {ADMIN_USERNAME}\nপেমেন্ট করার পর তিনি অ্যাড করে দেবেন।")
         return
     ctx.user_data["await_proof"] = {"days": days, "method": method}
     await q.message.reply_text(pay_instructions(method, days))
@@ -394,7 +500,7 @@ async def send_proof(update: Update, ctx: ContextTypes.DEFAULT_TYPE, info):
         await ctx.bot.send_document(ADMIN_ID, m.document.file_id, caption=cap, reply_markup=kb)
     else:
         await ctx.bot.send_message(ADMIN_ID, cap + f"\nTrxID/Order ID: {m.text.strip()[:200]}", reply_markup=kb)
-    await m.reply_text("✅ পেমেন্টের তথ্য অ্যাডমিনের কাছে পাঠানো হয়েছে। অনুমোদন হলেই চালু হবে, আমি জানিয়ে দেব।\nদেরি হলে অ্যাডমিনকে মেসেজ দিন।")
+    await m.reply_text(f"✅ পেমেন্টের তথ্য অ্যাডমিনের কাছে পাঠানো হয়েছে। অনুমোদন হলেই চালু হবে, আমি জানিয়ে দেব।\nদেরি হলে অ্যাডমিনকে মেসেজ দিন: {ADMIN_USERNAME}")
 
 
 async def proof_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -435,7 +541,7 @@ ABOUT = """🛠️ কমান্ড তালিকা (শুধু অ্য
 
 👑 অ্যাডমিন:
 /about - এই তালিকা
-/adduser ID - ইউজার যোগ (ফ্রি অ্যাক্সেস)
+/adduser ID - ইউজার যোগ (সীমাহীন অ্যাক্সেস)
 /removeuser ID - ইউজার সরানো (সব অ্যাক্সেস বন্ধ)
 /users - সব ইউজার ও প্রিমিয়ামের মেয়াদ
 /grant ID দিন - হাতে প্রিমিয়াম দেওয়া (যেমন /grant 123456 15)
@@ -448,12 +554,13 @@ ABOUT = """🛠️ কমান্ড তালিকা (শুধু অ্য
 /status - নিজের প্ল্যান দেখা
 /premium - প্রিমিয়াম প্ল্যান ও পেমেন্ট
 
-✅ অনুমোদিত বা প্রিমিয়াম ইউজার:
+✅ সবাই (ফ্রিতে সীমিত, প্রিমিয়াম বা যোগ করা ইউজারের সীমাহীন):
 ছবি পাঠানো - ছবির লিংক বানানো শুরু
 /addlink - টাইটেলসহ লিংক সেভ করা
 /links - সেভ করা লিংক দেখা ও মোছা
 /cancel - চলমান কাজ বাতিল
 
+🆓 ফ্রি ট্রায়াল: ৭ দিন, দিনে ৫টা লিংক, ১টা সেভ করা লিংক (FREE_DAYS / FREE_DAILY / FREE_LINKS দিয়ে বদলানো যায়)
 💎 প্ল্যান: ১৫ দিন $1 (৳127), ১ মাস $2 (৳254)
 পেমেন্ট: Telegram Stars (অটো), বিকাশ, নগদ, Binance Pay।
 বিকাশ/নগদ/Binance Pay-এ ইউজার TrxID/Order ID বা স্ক্রিনশট পাঠালে আপনার কাছে ✅/❌ বাটন আসে। ✅ চাপলেই প্রিমিয়াম অটো চালু হয়।"""
@@ -509,7 +616,7 @@ async def removeuser(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @admin_only
 async def users_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = load_users()
-    lines = [f"✅ {u} — ফ্রি ইউজার" for u in d["users"]]
+    lines = [f"✅ {u} — সীমাহীন ইউজার" for u in d["users"]]
     for u, exp in d["premium"].items():
         try:
             dt = datetime.fromisoformat(exp)
@@ -574,6 +681,7 @@ async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     uid = update.effective_user.id
+    ctx.user_data["uid"] = uid
     if m.photo:
         file_id = m.photo[-1].file_id
     elif m.document and (m.document.mime_type or "").startswith("image/"):
@@ -661,15 +769,23 @@ async def finish(msg, ctx, link):
         dest_js=json.dumps(link).replace("<", "\\u003c"),
     )
     (DOCS / "p" / f"{pid}.html").write_text(page, encoding="utf-8")
+    uid = ctx.user_data.get("uid", 0)
+    if not is_full(uid):
+        add_usage(uid, 1)
     try:
         await asyncio.to_thread(git_push, f"page {pid}")
     except Exception as e:
+        if not is_full(uid):
+            add_usage(uid, -1)
         await msg.reply_text(f"⚠️ লিংক বানানো যায়নি: {e}")
         return WAIT_PHOTO
 
     await msg.reply_text(f"✅ আপনার শেয়ার লিংক:\n{url}", disable_web_page_preview=True)
     await msg.reply_text("এটা যেখানে খুশি পেস্ট করুন। লাইভ হতে ১-২ মিনিট লাগতে পারে, হলে জানাবো।")
     ctx.user_data.pop("pid", None)
+    r = remaining(uid)
+    if r is not None:
+        await msg.reply_text(f"🆓 আজ আর {r}টা ফ্রি লিংক বাকি। সীমাহীন চাইলে /premium")
 
     if await asyncio.to_thread(wait_live, url):
         await msg.reply_text("🟢 লিংক লাইভ হয়েছে। আরেকটা করতে ছবি পাঠান।")
@@ -680,7 +796,18 @@ async def finish(msg, ctx, link):
 
 # ================= লিংক সেভ করা (/addlink) ও মোছা (/links) =================
 async def add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await gate(update):
+    uid = update.effective_user.id
+    await save_trial(uid)
+    if not is_full(uid) and not trial_active(uid):
+        await update.message.reply_text(
+            f"⏳ আপনার {FREE_DAYS} দিনের ফ্রি ট্রায়াল শেষ। প্রিমিয়াম নিন।\n\n" + plans_text(),
+            reply_markup=plans_keyboard())
+        return ConversationHandler.END
+    if not is_full(uid) and len(load_links(uid)) >= FREE_LINKS:
+        await update.message.reply_text(
+            f"🔒 ফ্রিতে সর্বোচ্চ {FREE_LINKS}টা লিংক সেভ করা যায়। /links দিয়ে পুরোনোটা মুছুন "
+            "অথবা প্রিমিয়াম নিয়ে সীমাহীন সেভ করুন।\n\n" + plans_text(),
+            reply_markup=plans_keyboard())
         return ConversationHandler.END
     await update.message.reply_text("লিংকের টাইটেল লিখুন (যেমন: Avatar মুভি) ✏️")
     return ADD_TITLE
@@ -716,8 +843,6 @@ async def add_url(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def links_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await gate(update):
-        return
     links = load_links(update.effective_user.id)
     if not links:
         await update.message.reply_text("কোনো লিংক সেভ নেই। /addlink দিয়ে যোগ করুন।")
