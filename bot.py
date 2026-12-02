@@ -306,16 +306,48 @@ def bdt(days):
     return int(round(PLANS[days][1] * DOLLAR_RATE))
 
 
+ICON = {15: "💎", 30: "👑"}
+
+
 def plans_text():
     return "💎 প্রিমিয়াম প্ল্যান:\n" + "\n".join(
-        f"• {n} — ${usd} (৳{bdt(days)})" for days, (n, usd, _) in PLANS.items()
+        f"• {ICON.get(days, '💎')} {n} — ${usd} (৳{bdt(days)})" for days, (n, usd, _) in PLANS.items()
     ) + f"\n\n📩 পেমেন্টের পর যোগাযোগ: {ADMIN_USERNAME}"
 
 
 def plans_keyboard():
     return InlineKeyboardMarkup([[InlineKeyboardButton(
-        f"{n} — ${usd} (৳{bdt(days)})", callback_data=f"plan:{days}")]
+        f"{ICON.get(days, '💎')} {n} — ${usd} (৳{bdt(days)})", callback_data=f"plan:{days}")]
         for days, (n, usd, _) in PLANS.items()])
+
+
+def plans3_keyboard():
+    """ফ্রি + দুটো প্রিমিয়াম প্ল্যান।"""
+    rows = [[InlineKeyboardButton(f"🆓 ফ্রি প্ল্যান ({FREE_DAYS} দিন)", callback_data="free")]]
+    rows += plans_keyboard().inline_keyboard
+    return InlineKeyboardMarkup(rows)
+
+
+def overview_text(uid):
+    p15, p30 = PLANS[15], PLANS[30]
+    return (
+        "👋 স্বাগতম! নিজের প্ল্যান বেছে নিন 👇\n\n"
+        f"🆓 ফ্রি প্ল্যান — {FREE_DAYS} দিন\n"
+        f"• দিনে {FREE_DAILY}টা লিংক\n• {FREE_LINKS}টা লিংক সেভ\n• কার্ডে \"Watch Now\" লেখা\n\n"
+        f"💎 {p15[0]} — ${p15[1]} (৳{bdt(15)})\n"
+        "• সীমাহীন লিংক বানানো\n• সীমাহীন লিংক সেভ\n• নিজের শিরোনাম\n\n"
+        f"👑 {p30[0]} — ${p30[1]} (৳{bdt(30)})\n"
+        f"• ১৫ দিনের সব সুবিধা, মেয়াদ ৩০ দিন\n\n"
+        f"📌 আপনার বর্তমান অবস্থা: {plan_line(uid)}\n"
+        f"📩 যোগাযোগ: {ADMIN_USERNAME}")
+
+
+def full_line(uid):
+    if uid == ADMIN_ID:
+        return "👑 অ্যাডমিন — সীমাহীন"
+    if uid in load_users()["users"]:
+        return "✅ অনুমোদিত ইউজার — সীমাহীন"
+    return f"💎 প্রিমিয়াম — {fmt(premium_until(uid))} পর্যন্ত"
 
 
 async def save_trial(uid):
@@ -353,17 +385,17 @@ def plan_line(uid):
 
 
 # ================= নিচের মেনু বাটন (অ্যাডমিন কমান্ড বাদে) =================
-B_NEW = "🖼️ নতুন লিংক বানান"
+B_NEW = "✨ নতুন লিংক বানান"
 B_NEW_L = B_NEW + " 💎"
-B_SAVE = "➕ লিংক সেভ করুন"
+B_SAVE = "📌 লিংক সেভ করুন"
 B_SAVE_L = B_SAVE + " 💎"
 B_LINKS = "🔗 আমার লিংক"
 B_TITLE = "✏️ নিজের শিরোনাম"
 B_TITLE_L = B_TITLE + " 💎"
 B_PLAN = "📊 আমার প্ল্যান"
-B_PREM = "💎 প্রিমিয়াম নিন"
+B_PREM = "👑 প্রিমিয়াম প্ল্যান"
 B_ID = "🆔 আমার ID"
-B_SUP = "📩 সাপোর্ট"
+B_SUP = "💬 সাপোর্ট"
 ALL_BUTTONS = [B_NEW, B_NEW_L, B_SAVE, B_SAVE_L, B_LINKS, B_TITLE, B_TITLE_L, B_PLAN, B_PREM, B_ID, B_SUP]
 MENU_FILTER = filters.Regex("^(?:" + "|".join(re.escape(b) for b in ALL_BUTTONS) + ")$")
 
@@ -400,16 +432,35 @@ async def notify(ctx, uid, text):
 # ================= সবার জন্য: /start /myid /status /premium =================
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    await save_trial(uid)
-    await update.message.reply_text(
-        "ছবি পাঠান 🖼️\n(ক্যাপশনে লিখলে সেটা কার্ডের শিরোনাম হবে)\n\n"
-        f"আপনার প্ল্যান: {plan_line(uid)}\n\n"
-        "নিচের বাটন থেকে বেছে নিন 👇\n💎 চিহ্ন মানে প্রিমিয়াম লাগবে বা ফ্রি সীমা শেষ।",
-        reply_markup=menu_kb(uid))
-    if remaining(uid) is not None:
-        await update.message.reply_text("💎 সীমাহীন ব্যবহার চাইলে:\n\n" + plans_text(),
-                                        reply_markup=plans_keyboard())
+    if is_full(uid):
+        await update.message.reply_text(
+            f"স্বাগতম! আপনার প্ল্যান: {full_line(uid)}\n\nছবি পাঠান 🖼️ বা নিচের মেনু থেকে বেছে নিন 👇\n"
+            "(💎 চিহ্ন মানে প্রিমিয়াম লাগবে বা ফ্রি সীমা শেষ)",
+            reply_markup=menu_kb(uid))
+        return WAIT_PHOTO
+    await update.message.reply_text(overview_text(uid), reply_markup=plans3_keyboard())
+    await update.message.reply_text("নিচের মেনু থেকেও শুরু করতে পারেন 👇\n(💎 চিহ্ন মানে প্রিমিয়াম লাগবে বা ফ্রি সীমা শেষ)",
+                                    reply_markup=menu_kb(uid))
     return WAIT_PHOTO
+
+
+async def free_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = q.from_user.id
+    if is_full(uid):
+        await q.message.reply_text(f"আপনার প্ল্যান আগে থেকেই সীমাহীন ✅\n{full_line(uid)}",
+                                   reply_markup=menu_kb(uid))
+        return
+    await save_trial(uid)
+    if not trial_active(uid):
+        await q.message.reply_text(
+            f"⏳ আপনার {FREE_DAYS} দিনের ফ্রি ট্রায়াল শেষ। চালিয়ে যেতে প্রিমিয়াম নিন।\n\n" + plans_text(),
+            reply_markup=plans_keyboard())
+        return
+    await q.message.reply_text(
+        f"✅ ফ্রি প্ল্যান চালু!\n{plan_line(uid)}\n\nছবি পাঠান 🖼️ বা নিচের মেনু থেকে বেছে নিন 👇",
+        reply_markup=menu_kb(uid))
 
 
 async def menu_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -986,6 +1037,7 @@ def main():
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("premium", premium))
     app.add_handler(CommandHandler("links", links_cmd))
+    app.add_handler(CallbackQueryHandler(free_cb, pattern=r"^free$"))
     app.add_handler(CallbackQueryHandler(plan_cb, pattern=r"^plan:"))
     app.add_handler(CallbackQueryHandler(star_cb, pattern=r"^star:"))
     app.add_handler(CallbackQueryHandler(pay_cb, pattern=r"^pay:"))
