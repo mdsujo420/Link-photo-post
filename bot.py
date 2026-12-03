@@ -26,7 +26,8 @@ DOLLAR_RATE = float(os.environ.get("DOLLAR_RATE") or 127)   # ১ ডলার =
 ADMIN_USERNAME = (os.environ.get("ADMIN_USERNAME") or "@md_sujon_420").strip()   # পেমেন্টের পর যোগাযোগ
 
 # ফ্রি ইউজারদের সীমা
-FREE_DAILY = int(os.environ.get("FREE_DAILY") or 5)    # দিনে কতটা শেয়ার লিংক বানাতে পারবে
+PUBLIC_DAILY = int(os.environ.get("PUBLIC_DAILY") or 1)  # সবার জন্য ফ্রি: দিনে কয়টা লিংক (ট্রায়াল ছাড়াই)
+FREE_DAILY = int(os.environ.get("FREE_DAILY") or 5)    # ৭ দিনের ট্রায়ালে দিনে কতটা শেয়ার লিংক
 FREE_LINKS = int(os.environ.get("FREE_LINKS") or 1)    # সর্বোচ্চ কতটা লিংক সেভ রাখতে পারবে
 FREE_DAYS = int(os.environ.get("FREE_DAYS") or 7)      # ফ্রি ট্রায়াল কত দিনের
 
@@ -147,8 +148,16 @@ def add_usage(uid, delta):
     USAGE_FILE.write_text(json.dumps(d), encoding="utf-8")
 
 
+def trial_start(uid):
+    s = (_usage().get(str(uid)) or {}).get("first")
+    try:
+        return datetime.fromisoformat(s) if s else None
+    except Exception:
+        return None
+
+
 def ensure_trial(uid):
-    """প্রথমবার ব্যবহারে ফ্রি ট্রায়াল শুরু করে। নতুন হলে True।"""
+    """ট্রায়াল শুরু করে (শুধু বাটন চাপলে, একবারই)। নতুন হলে True।"""
     if is_full(uid):
         return False
     d = _usage()
@@ -161,31 +170,34 @@ def ensure_trial(uid):
     return True
 
 
+def trial_used(uid):
+    return trial_start(uid) is not None
+
+
 def trial_end(uid):
-    s = (_usage().get(str(uid)) or {}).get("first")
-    try:
-        return datetime.fromisoformat(s) + timedelta(days=FREE_DAYS) if s else None
-    except Exception:
-        return None
+    s = trial_start(uid)
+    return s + timedelta(days=FREE_DAYS) if s else None
 
 
-def trial_active(uid):
+def trial_running(uid):
     e = trial_end(uid)
-    return e is None or now() < e
+    return bool(e and now() < e)
 
 
 def days_left(uid):
     e = trial_end(uid)
-    return FREE_DAYS if e is None else max(0, int((e - now()).total_seconds() // 86400) + 1)
+    return 0 if not e else max(0, int((e - now()).total_seconds() // 86400) + 1)
+
+
+def daily_limit(uid):
+    return FREE_DAILY if trial_running(uid) else PUBLIC_DAILY
 
 
 def remaining(uid):
-    """সীমাহীন হলে None, নইলে আজ বাকি কয়টা (ট্রায়াল শেষ হলে ০)।"""
+    """সীমাহীন হলে None, নইলে আজ বাকি কয়টা।"""
     if is_full(uid):
         return None
-    if not trial_active(uid):
-        return 0
-    return max(0, FREE_DAILY - used_today(uid))
+    return max(0, daily_limit(uid) - used_today(uid))
 
 
 def grant_premium(uid, days):
@@ -321,23 +333,18 @@ def plans_keyboard():
         for days, (n, usd, _) in PLANS.items()])
 
 
-def plans3_keyboard():
-    """ফ্রি + দুটো প্রিমিয়াম প্ল্যান।"""
-    rows = [[InlineKeyboardButton(f"🆓 ফ্রি প্ল্যান ({FREE_DAYS} দিন)", callback_data="free")]]
-    rows += plans_keyboard().inline_keyboard
-    return InlineKeyboardMarkup(rows)
-
-
 def overview_text(uid):
     p15, p30 = PLANS[15], PLANS[30]
     return (
-        "👋 স্বাগতম! নিজের প্ল্যান বেছে নিন 👇\n\n"
-        f"🆓 ফ্রি প্ল্যান — {FREE_DAYS} দিন\n"
-        f"• দিনে {FREE_DAILY}টা লিংক\n• {FREE_LINKS}টা লিংক সেভ\n• কার্ডে \"Watch Now\" লেখা\n\n"
+        "👋 স্বাগতম! প্ল্যানগুলো দেখুন 👇\n\n"
+        "🆓 ফ্রি (সবার জন্য, নিতে হয় না)\n"
+        f"• দিনে {PUBLIC_DAILY}টা লিংক বানানো\n• ছবি আর লিংক দিলেই ফাইনাল রেজাল্ট\n\n"
+        f"🎁 {FREE_DAYS} দিনের ট্রায়াল (একবার, বাটন চাপলে চালু)\n"
+        f"• দিনে {FREE_DAILY}টা লিংক\n• {FREE_LINKS}টা লিংক সেভ করা\n\n"
         f"💎 {p15[0]} — ${p15[1]} (৳{bdt(15)})\n"
-        "• সীমাহীন লিংক বানানো\n• সীমাহীন লিংক সেভ\n• নিজের শিরোনাম\n\n"
+        "• সীমাহীন লিংক বানানো ও সেভ\n• নিজের শিরোনাম\n\n"
         f"👑 {p30[0]} — ${p30[1]} (৳{bdt(30)})\n"
-        f"• ১৫ দিনের সব সুবিধা, মেয়াদ ৩০ দিন\n\n"
+        "• ১৫ দিনের সব সুবিধা, মেয়াদ ৩০ দিন\n\n"
         f"📌 আপনার বর্তমান অবস্থা: {plan_line(uid)}\n"
         f"📩 যোগাযোগ: {ADMIN_USERNAME}")
 
@@ -358,20 +365,30 @@ async def save_trial(uid):
             pass
 
 
+def plans_menu(uid):
+    """ট্রায়াল (নেওয়া না হলে) + ১৫ দিন + ১ মাসের বাটন।"""
+    rows = []
+    if not is_full(uid) and not trial_used(uid):
+        rows.append([InlineKeyboardButton(f"🎁 {FREE_DAYS} দিনের ট্রায়াল নিন", callback_data="free")])
+    rows += plans_keyboard().inline_keyboard
+    return InlineKeyboardMarkup(rows)
+
+
 async def gate(update: Update):
-    """ট্রায়াল শেষ বা দৈনিক সীমা শেষ হলে প্রিমিয়ামের প্রস্তাব দেখায়।"""
+    """আজকের সীমা শেষ হলে প্ল্যান দেখায়।"""
     uid = update.effective_user.id
-    await save_trial(uid)
     r = remaining(uid)
     if r is None or r > 0:
         return True
-    if not trial_active(uid):
-        text = f"⏳ আপনার {FREE_DAYS} দিনের ফ্রি ট্রায়াল শেষ। চালিয়ে যেতে প্রিমিয়াম নিন।"
-    else:
-        text = (f"⏳ আজকের ফ্রি সীমা ({FREE_DAILY}টা) শেষ। কাল আবার পাবেন, "
+    if trial_running(uid):
+        text = (f"⏳ আজকের ট্রায়াল সীমা ({FREE_DAILY}টা) শেষ। কাল আবার পাবেন, "
                 "অথবা প্রিমিয়াম নিয়ে সীমাহীন ব্যবহার করুন।")
-    await update.effective_message.reply_text(text + "\n\n" + plans_text(),
-                                              reply_markup=plans_keyboard())
+    elif trial_used(uid):
+        text = (f"⏳ আজকের ফ্রি লিংক ({PUBLIC_DAILY}টা) শেষ, আর আপনার {FREE_DAYS} দিনের ট্রায়াল শেষ। "
+                "আরও ব্যবহার করতে প্রিমিয়াম নিন।")
+    else:
+        text = f"⏳ আজকের ফ্রি লিংক ({PUBLIC_DAILY}টা) শেষ। আরও ব্যবহার করতে প্ল্যান বেছে নিন 👇"
+    await update.effective_message.reply_text(text + "\n\n" + plans_text(), reply_markup=plans_menu(uid))
     return False
 
 
@@ -379,9 +396,10 @@ def plan_line(uid):
     r = remaining(uid)
     if r is None:
         return "সীমাহীন ✅"
-    if not trial_active(uid):
-        return f"ফ্রি ট্রায়াল ({FREE_DAYS} দিন) শেষ"
-    return f"ফ্রি ট্রায়াল: {days_left(uid)} দিন বাকি, আজ বাকি {r}টা লিংক (দিনে {FREE_DAILY}টা)"
+    if trial_running(uid):
+        return f"🎁 ট্রায়াল: {days_left(uid)} দিন বাকি, আজ বাকি {r}টা (দিনে {FREE_DAILY}টা)"
+    base = f"🆓 ফ্রি: আজ বাকি {r}টা (দিনে {PUBLIC_DAILY}টা)"
+    return base + (" — ট্রায়াল শেষ" if trial_used(uid) else "")
 
 
 # ================= নিচের মেনু বাটন (অ্যাডমিন কমান্ড বাদে) =================
@@ -397,14 +415,24 @@ B_PREM = "👑 প্রিমিয়াম প্ল্যান"
 B_ID = "🆔 আমার ID"
 B_SUP = "💬 সাপোর্ট"
 ALL_BUTTONS = [B_NEW, B_NEW_L, B_SAVE, B_SAVE_L, B_LINKS, B_TITLE, B_TITLE_L, B_PLAN, B_PREM, B_ID, B_SUP]
-MENU_FILTER = filters.Regex("^(?:" + "|".join(re.escape(b) for b in ALL_BUTTONS) + ")$")
+# আগের সংস্করণের পুরোনো বাটন (ইউজারের স্ক্রিনে পুরোনো কীবোর্ড থেকে গেলে যাতে কাজ করে)
+LEGACY = {}
+for _old, _new in [("🖼️ নতুন লিংক বানান", B_NEW), ("➕ লিংক সেভ করুন", B_SAVE),
+                   ("💎 প্রিমিয়াম নিন", B_PREM), ("📩 সাপোর্ট", B_SUP)]:
+    for _v in (_old, _old.replace("\ufe0f", "")):
+        LEGACY[_v] = _new
+        LEGACY[_v + " 💎"] = {B_NEW: B_NEW_L, B_SAVE: B_SAVE_L}.get(_new, _new)
+for _t in (B_TITLE, B_TITLE_L):
+    LEGACY[_t.replace("\ufe0f", "")] = _t
+ALL_MATCH = ALL_BUTTONS + list(LEGACY.keys())
+MENU_FILTER = filters.Regex("^(?:" + "|".join(re.escape(b) for b in ALL_MATCH) + ")$")
 
 
 def menu_kb(uid):
     """ইউজারের অবস্থা অনুযায়ী বাটন সাজায়। সীমা শেষ বা প্রিমিয়াম-ফিচারে 💎 চিহ্ন থাকে।"""
     r = remaining(uid)
     new = B_NEW if (r is None or r > 0) else B_NEW_L
-    locked_save = (not is_full(uid)) and (not trial_active(uid) or len(load_links(uid)) >= FREE_LINKS)
+    locked_save = (not is_full(uid)) and (not trial_running(uid) or len(load_links(uid)) >= FREE_LINKS)
     save = B_SAVE_L if locked_save else B_SAVE
     title = B_TITLE if is_full(uid) else B_TITLE_L
     return ReplyKeyboardMarkup(
@@ -435,12 +463,13 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if is_full(uid):
         await update.message.reply_text(
             f"স্বাগতম! আপনার প্ল্যান: {full_line(uid)}\n\nছবি পাঠান 🖼️ বা নিচের মেনু থেকে বেছে নিন 👇\n"
-            "(💎 চিহ্ন মানে প্রিমিয়াম লাগবে বা ফ্রি সীমা শেষ)",
+            "(💎 চিহ্ন মানে প্রিমিয়াম লাগবে বা সীমা শেষ)",
             reply_markup=menu_kb(uid))
         return WAIT_PHOTO
-    await update.message.reply_text(overview_text(uid), reply_markup=plans3_keyboard())
-    await update.message.reply_text("নিচের মেনু থেকেও শুরু করতে পারেন 👇\n(💎 চিহ্ন মানে প্রিমিয়াম লাগবে বা ফ্রি সীমা শেষ)",
-                                    reply_markup=menu_kb(uid))
+    await update.message.reply_text(overview_text(uid), reply_markup=plans_menu(uid))
+    await update.message.reply_text(
+        "ফ্রিতে এখনই শুরু করতে পারেন, ছবি পাঠান 🖼️ বা নিচের মেনু চাপুন 👇\n(💎 চিহ্ন মানে প্রিমিয়াম লাগবে বা সীমা শেষ)",
+        reply_markup=menu_kb(uid))
     return WAIT_PHOTO
 
 
@@ -452,20 +481,26 @@ async def free_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.message.reply_text(f"আপনার প্ল্যান আগে থেকেই সীমাহীন ✅\n{full_line(uid)}",
                                    reply_markup=menu_kb(uid))
         return
-    await save_trial(uid)
-    if not trial_active(uid):
+    if trial_running(uid):
+        await q.message.reply_text(f"🎁 আপনার ট্রায়াল চলছে।\n{plan_line(uid)}", reply_markup=menu_kb(uid))
+        return
+    if trial_used(uid):
         await q.message.reply_text(
-            f"⏳ আপনার {FREE_DAYS} দিনের ফ্রি ট্রায়াল শেষ। চালিয়ে যেতে প্রিমিয়াম নিন।\n\n" + plans_text(),
+            f"আপনি আগেই {FREE_DAYS} দিনের ট্রায়াল নিয়েছেন। চালিয়ে যেতে প্রিমিয়াম নিন।\n\n" + plans_text(),
             reply_markup=plans_keyboard())
         return
+    await save_trial(uid)
     await q.message.reply_text(
-        f"✅ ফ্রি প্ল্যান চালু!\n{plan_line(uid)}\n\nছবি পাঠান 🖼️ বা নিচের মেনু থেকে বেছে নিন 👇",
+        f"🎁 {FREE_DAYS} দিনের ট্রায়াল চালু!\n{plan_line(uid)}\n\nছবি পাঠান 🖼️ বা নিচের মেনু থেকে বেছে নিন 👇",
         reply_markup=menu_kb(uid))
 
 
 async def menu_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     t = update.message.text
     uid = update.effective_user.id
+    if t in LEGACY and t not in ALL_BUTTONS:        # পুরোনো কীবোর্ড -> নতুন কীবোর্ড পাঠিয়ে দেওয়া
+        t = LEGACY[t]
+        await update.message.reply_text("✨ মেনু আপডেট হয়েছে।", reply_markup=menu_kb(uid))
     if t in (B_NEW, B_NEW_L):
         if not await gate(update):
             return ConversationHandler.END
@@ -503,17 +538,11 @@ async def myid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    if uid == ADMIN_ID:
-        await update.message.reply_text("👑 আপনি অ্যাডমিন। সীমাহীন অ্যাক্সেস।")
-    elif uid in load_users()["users"]:
-        await update.message.reply_text("✅ আপনি অনুমোদিত ইউজার (সীমাহীন অ্যাক্সেস)।")
-    elif is_premium(uid):
-        await update.message.reply_text(f"💎 প্রিমিয়াম চালু। মেয়াদ: {fmt(premium_until(uid))} পর্যন্ত।")
+    if is_full(uid):
+        await update.message.reply_text(f"আপনার প্ল্যান: {full_line(uid)}")
     else:
-        await save_trial(uid)
         await update.message.reply_text(
-            f"🆓 {plan_line(uid)}\nসর্বোচ্চ {FREE_LINKS}টা লিংক সেভ রাখা যায়।\n\n"
-            "সীমাহীন চাইলে 👇\n\n" + plans_text(), reply_markup=plans_keyboard())
+            f"{plan_line(uid)}\n\nআরও সুবিধা চাইলে 👇\n\n" + plans_text(), reply_markup=plans_menu(uid))
 
 
 async def premium(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -675,7 +704,8 @@ ABOUT = """🛠️ কমান্ড তালিকা (শুধু অ্য
 /links - সেভ করা লিংক দেখা ও মোছা
 /cancel - চলমান কাজ বাতিল
 
-🆓 ফ্রি ট্রায়াল: ৭ দিন, দিনে ৫টা লিংক, ১টা সেভ করা লিংক (FREE_DAYS / FREE_DAILY / FREE_LINKS দিয়ে বদলানো যায়)
+🆓 ফ্রি (সবার জন্য): দিনে ১টা লিংক, ট্রায়াল ছাড়াই (PUBLIC_DAILY)
+🎁 ৭ দিনের ট্রায়াল (বাটন চাপলে, একবার): দিনে ৫টা, ১টা সেভ (FREE_DAYS / FREE_DAILY / FREE_LINKS)
 💎 প্ল্যান: ১৫ দিন $1 (৳127), ১ মাস $2 (৳254)
 পেমেন্ট: Telegram Stars (অটো), বিকাশ, নগদ, Binance Pay।
 বিকাশ/নগদ/Binance Pay-এ ইউজার TrxID/Order ID বা স্ক্রিনশট পাঠালে আপনার কাছে ✅/❌ বাটন আসে। ✅ চাপলেই প্রিমিয়াম অটো চালু হয়।"""
@@ -778,6 +808,14 @@ async def stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def auto_stop(ctx: ContextTypes.DEFAULT_TYPE):
     await notify(ctx, ADMIN_ID, "⏰ সময় শেষ, বট বন্ধ হচ্ছে। আবার চালাতে Actions থেকে Run করুন।")
     os._exit(0)
+
+
+async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
+    err = ctx.error
+    try:
+        await ctx.bot.send_message(ADMIN_ID, f"⚠️ বটে এরর: {type(err).__name__}: {str(err)[:300]}")
+    except Exception:
+        pass
 
 
 async def on_start(app):
@@ -919,7 +957,11 @@ async def finish(msg, ctx, link):
         await msg.reply_text("ℹ️ নিজের শিরোনাম 💎 শুধু প্রিমিয়ামে। ফ্রিতে কার্ডে \"Watch Now\" বসেছে।")
     r = remaining(uid)
     if r is not None:
-        await msg.reply_text(f"🆓 আজ আর {r}টা ফ্রি লিংক বাকি। সীমাহীন চাইলে /premium")
+        if r > 0:
+            await msg.reply_text(f"🆓 আজ আর {r}টা লিংক বাকি।")
+        else:
+            await msg.reply_text("⏳ আজকের ফ্রি লিংক শেষ। আরও বানাতে প্ল্যান বেছে নিন 👇\n\n" + plans_text(),
+                                 reply_markup=plans_menu(uid))
 
     if await asyncio.to_thread(wait_live, url):
         await msg.reply_text("🟢 লিংক লাইভ হয়েছে। আরেকটা করতে ছবি পাঠান।")
@@ -931,15 +973,16 @@ async def finish(msg, ctx, link):
 # ================= লিংক সেভ করা (/addlink) ও মোছা (/links) =================
 async def add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    await save_trial(uid)
-    if not is_full(uid) and not trial_active(uid):
-        await update.message.reply_text(
-            f"⏳ আপনার {FREE_DAYS} দিনের ফ্রি ট্রায়াল শেষ। প্রিমিয়াম নিন।\n\n" + plans_text(),
-            reply_markup=plans_keyboard())
+    if not is_full(uid) and not trial_running(uid):
+        if trial_used(uid):
+            text = f"⏳ আপনার {FREE_DAYS} দিনের ট্রায়াল শেষ। লিংক সেভ করতে প্রিমিয়াম নিন 💎"
+        else:
+            text = f"🔒 লিংক সেভ করা {FREE_DAYS} দিনের ট্রায়াল বা প্রিমিয়ামে পাওয়া যায় 💎"
+        await update.message.reply_text(text + "\n\n" + plans_text(), reply_markup=plans_menu(uid))
         return ConversationHandler.END
     if not is_full(uid) and len(load_links(uid)) >= FREE_LINKS:
         await update.message.reply_text(
-            f"🔒 ফ্রিতে সর্বোচ্চ {FREE_LINKS}টা লিংক সেভ করা যায়। /links দিয়ে পুরোনোটা মুছুন "
+            f"🔒 ট্রায়ালে সর্বোচ্চ {FREE_LINKS}টা লিংক সেভ করা যায়। /links দিয়ে পুরোনোটা মুছুন "
             "অথবা প্রিমিয়াম নিয়ে সীমাহীন সেভ করুন।\n\n" + plans_text(),
             reply_markup=plans_keyboard())
         return ConversationHandler.END
@@ -1016,6 +1059,7 @@ async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def main():
     app = ApplicationBuilder().token(TOKEN).post_init(on_start).build()
+    app.add_error_handler(on_error)
     app.job_queue.run_once(auto_stop, RUN_MINUTES * 60)
 
     photo = filters.PHOTO | filters.Document.IMAGE
