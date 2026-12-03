@@ -39,5 +39,9 @@ jobs:
           NAGAD_NUMBER: ${{ secrets.NAGAD_NUMBER }}
           BINANCE_PAY_ID: ${{ secrets.BINANCE_PAY_ID }}
           DOLLAR_RATE: ${{ vars.DOLLAR_RATE }}
+          PUBLIC_DAILY: ${{ vars.PUBLIC_DAILY }}
+          FREE_DAYS: ${{ vars.FREE_DAYS }}
+          FREE_DAILY: ${{ vars.FREE_DAILY }}
+          FREE_LINKS: ${{ vars.FREE_LINKS }}
           STARS_15D: ${{ vars.STARS_15D }}
           STARS_30D: ${{ vars.STARS_30D }}
