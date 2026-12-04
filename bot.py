@@ -1,13 +1,14 @@
-import os, re, json, html, time, secrets, subprocess, asyncio, urllib.request, urllib.parse
+import os, re, json, html, time, secrets, subprocess, asyncio, threading, urllib.request, urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from telegram import (
     Update, InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM, LabeledPrice,
-    ReplyKeyboardMarkup, BotCommand,
+    ReplyKeyboardMarkup, BotCommand, BotCommandScopeChat,
 )
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler,
     PreCheckoutQueryHandler, ConversationHandler, ContextTypes, filters,
+    ApplicationHandlerStop, TypeHandler,
 )
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -57,7 +58,9 @@ LINKS_FILE = DATA / "links.json"
 USERS_FILE = DATA / "users.json"
 USAGE_FILE = DATA / "usage.json"
 INVOICES_FILE = DATA / "invoices.json"
-for f_, init in ((LINKS_FILE, "{}"), (USAGE_FILE, "{}"), (INVOICES_FILE, '{"done": {}}'), (USERS_FILE, '{"users": [], "premium": {}}')):
+MEMBERS_FILE = DATA / "members.json"
+for f_, init in ((LINKS_FILE, "{}"), (USAGE_FILE, "{}"), (INVOICES_FILE, '{"done": {}}'), (MEMBERS_FILE, "{}"),
+                  (USERS_FILE, '{"users": [], "premium": {}, "paused": {}}')):
     if not f_.exists():
         f_.write_text(init, encoding="utf-8")
 
@@ -168,6 +171,7 @@ def load_users():
         d = {}
     d.setdefault("users", [])
     d.setdefault("premium", {})
+    d.setdefault("paused", {})
     return d
 
 
@@ -221,6 +225,99 @@ def grant_premium(uid, days):
     d["premium"][str(uid)] = new.isoformat(timespec="seconds")
     save_users(d)
     return new
+
+
+def suspend_premium(uid):
+    """প্রিমিয়াম সাময়িক বন্ধ করে, বাকি সময় জমিয়ে রাখে। বাকি সেকেন্ড ফেরত দেয় (চালু না থাকলে None)।"""
+    d = load_users()
+    exp = premium_until(uid)
+    if not exp or exp <= now():
+        return None
+    secs = int((exp - now()).total_seconds())
+    d["premium"].pop(str(uid), None)
+    d["paused"][str(uid)] = secs
+    save_users(d)
+    return secs
+
+
+def restore_premium(uid):
+    """বন্ধ করা প্রিমিয়াম ফিরিয়ে দেয়, জমানো বাকি সময় এখান থেকে শুরু হয়। (নতুন মেয়াদ, বাকি সেকেন্ড) ফেরত দেয়।"""
+    d = load_users()
+    secs = d["paused"].pop(str(uid), None)
+    if secs is None:
+        return None
+    cur = premium_until(uid)
+    base = max(now(), cur) if cur else now()
+    new = base + timedelta(seconds=secs)
+    d["premium"][str(uid)] = new.isoformat(timespec="seconds")
+    save_users(d)
+    return new, secs
+
+
+def days_txt(secs):
+    return f"{max(1, -(-int(secs) // 86400))} দিন"
+
+
+# ---- সদস্য তালিকা (যারা বট চালু করেছে) ও ব্লক ----
+def load_members():
+    try:
+        return json.loads(MEMBERS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_members(d):
+    MEMBERS_FILE.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+_LAST_SEEN = {}
+
+
+def touch_member(user):
+    """সদস্য তালিকায় যোগ/আপডেট করে। নতুন হলে True।"""
+    d = load_members()
+    k = str(user.id)
+    new = k not in d
+    ts = time.time()
+    if new or ts - _LAST_SEEN.get(k, 0) > 3600:
+        rec = d.get(k) or {"first": now().isoformat(timespec="seconds")}
+        rec["name"] = user.full_name
+        rec["username"] = user.username or ""
+        rec["last"] = now().isoformat(timespec="seconds")
+        d[k] = rec
+        _LAST_SEEN[k] = ts
+        save_members(d)
+    return new
+
+
+def is_blocked(uid):
+    return bool((load_members().get(str(uid)) or {}).get("blocked"))
+
+
+def set_blocked(uid, flag):
+    d = load_members()
+    rec = d.get(str(uid)) or {"first": now().isoformat(timespec="seconds"), "name": "—", "username": ""}
+    rec["blocked"] = bool(flag)
+    d[str(uid)] = rec
+    save_members(d)
+
+
+def wipe_user(uid):
+    """ইউজারের সব ডেটা মুছে ফেলে।"""
+    k = str(uid)
+    m = load_members(); m.pop(k, None); save_members(m)
+    u = _usage(); u.pop(k, None); USAGE_FILE.write_text(json.dumps(u), encoding="utf-8")
+    ln = _all_links(); ln.pop(k, None); LINKS_FILE.write_text(json.dumps(ln, ensure_ascii=False, indent=1), encoding="utf-8")
+    d = load_users()
+    d["users"] = [x for x in d["users"] if x != uid]
+    d["premium"].pop(k, None)
+    d["paused"].pop(k, None)
+    save_users(d)
+
+
+def hide_premium(uid):
+    """অ্যাডমিন ও অ্যাড করা ইউজার প্রিমিয়ামের কিছুই দেখবে না।"""
+    return uid == ADMIN_ID or uid in load_users()["users"]
 
 
 def full_line(uid):
@@ -342,22 +439,26 @@ def save_links(uid, links):
 
 
 # ================= সাহায্যকারী ফাংশন =================
+_GIT_LOCK = threading.Lock()
+
+
 def git_push(msg):
     def run(*a, check=True):
         return subprocess.run(a, check=check, capture_output=True, text=True)
-    run("git", "add", "docs", "data")
-    if run("git", "diff", "--cached", "--quiet", check=False).returncode == 0:
-        return  # নতুন কিছু নেই
-    run("git", "-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com",
-        "commit", "-m", msg)
-    for _ in range(4):
-        try:
-            run("git", "pull", "--rebase")
-            run("git", "push")
-            return
-        except subprocess.CalledProcessError:
-            time.sleep(3)
-    raise RuntimeError("git push failed")
+    with _GIT_LOCK:                       # একসাথে দুটো push যাতে না চলে
+        run("git", "add", "docs", "data")
+        if run("git", "diff", "--cached", "--quiet", check=False).returncode == 0:
+            return  # নতুন কিছু নেই
+        run("git", "-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com",
+            "commit", "-m", msg)
+        for _ in range(4):
+            try:
+                run("git", "pull", "--rebase", "--autostash")
+                run("git", "push")
+                return
+            except subprocess.CalledProcessError:
+                time.sleep(3)
+        raise RuntimeError("git push failed")
 
 
 def shorten(url):
@@ -457,7 +558,8 @@ B_NEW_L = B_NEW + " 💎"
 B_PLAN = "📊 My Plan"
 B_PREM = "👑 Premium"
 B_MORE = "☰ More"
-ACTION_BY_LABEL = {B_NEW: "new", B_NEW_L: "new", B_PLAN: "plan", B_PREM: "prem", B_MORE: "more"}
+B_SUP = "💬 Support"
+ACTION_BY_LABEL = {B_NEW: "new", B_NEW_L: "new", B_PLAN: "plan", B_PREM: "prem", B_MORE: "more", B_SUP: "sup"}
 # আগের সংস্করণের পুরোনো বাটন (স্ক্রিনে থেকে গেলে যাতে কাজ করে)
 _LEGACY = {
     "new": ["🖼️ নতুন লিংক বানান", "✨ নতুন লিংক বানান"],
@@ -482,7 +584,7 @@ MENU_FILTER = filters.Regex("^(?:" + "|".join(re.escape(b) for b in ALL_LABELS) 
 def main_kb(uid):
     r = remaining(uid)
     new = B_NEW if (r is None or r > 0) else B_NEW_L
-    return ReplyKeyboardMarkup([[new], [B_PLAN, B_PREM], [B_MORE]], resize_keyboard=True,
+    return ReplyKeyboardMarkup([[new], [B_PLAN, B_SUP if hide_premium(uid) else B_PREM], [B_MORE]], resize_keyboard=True,
                                is_persistent=True, input_field_placeholder="Send a photo or tap a button")
 
 
@@ -548,6 +650,10 @@ async def status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def premium(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
+    if hide_premium(uid):
+        await say(update.effective_message, "✅ সীমাহীন অ্যাক্সেস", "আপনার সীমাহীন অ্যাক্সেস আছে।",
+                  "প্রিমিয়াম নেওয়ার দরকার নেই।")
+        return
     await say(update.effective_message, "👑 প্রিমিয়াম প্ল্যান", *plans_lines(), "", "প্ল্যান বেছে নিন 👇",
               kb=plans_menu(uid))
 
@@ -701,13 +807,13 @@ async def skip_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ================= ধাপ ৩: লিংক নেওয়া =================
 async def ask_link(msg, uid):
     links = load_links(uid)
-    kb = None
     if links:
         kb = IKM([[IKB(f"🔗 {l['title'][:40]}", callback_data=f"pick:{i}")] for i, l in enumerate(links)])
-        await say(msg, "🔗 লিংক বেছে নিন", "নিচের সেভ করা লিংক থেকে বেছে নিন 👇",
-                  "অথবা নতুন লিংক টাইপ করে পাঠান।", kb=kb)
+        await say(msg, "🔗 স্মার্ট লিংক", "<b>আপনার স্মার্ট লিংকটি দিন</b>",
+                  "অথবা সেভ করা থাকলে নিচ থেকে নির্বাচন করুন 👇", kb=kb)
     else:
-        await say(msg, "🔗 লিংক পাঠান", "মুভি সাইটের লিংক পাঠান।", "", "(লিংক সেভ করতে ☰ More → Save Link)")
+        await say(msg, "🔗 স্মার্ট লিংক", "<b>আপনার স্মার্ট লিংকটি দিন</b>", "",
+                  "(সেভ করে রাখলে পরে এখান থেকে নির্বাচন করতে পারবেন:", "☰ More → Save Link)")
 
 
 async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -790,13 +896,16 @@ async def finish(msg, ctx, link):
 
     ctx.user_data.pop("pid", None)
     ctx.user_data.pop("title", None)
-    out = []
-    if short_shown:
-        out += ["✂️ শর্ট লিংক:", code(short_shown), ""]
-    out += ["🔗 ফাইনাল লিংক (ট্যাপ করলেই কপি):", code(url), "",
-            "📌 যেখানে খুশি পেস্ট করুন", "⏳ লাইভ হতে ১-২ মিনিট লাগতে পারে"]
-    await prog.finish("✅ ফাইনাল লিংক রেডি", *out,
-                      kb=IKM([[IKB("🌐 Open Link", url=url), IKB("✨ New Link", callback_data="m:new")]]))
+    final_lines = ["<b>🎉 এটাই আপনার ফাইনাল লিংক!</b>",
+                   "ছবির লিংক এবং আপনার স্মার্ট লিংক এড করা হয়েছে।", "",
+                   "🔗 <b>ফাইনাল লিংক</b> (ট্যাপ করলেই কপি):", code(url), "",
+                   "📌 যেখানে খুশি পেস্ট করুন", "⏳ লাইভ হতে ১-২ মিনিট লাগতে পারে"]
+    final_kb = IKM([[IKB("🌐 Open Link", url=url), IKB("✨ New Link", callback_data="m:new")]])
+    if short_shown:                       # স্মার্ট (শর্ট) লিংক আলাদা বক্সে, ফাইনাল লিংক আলাদা বক্সে
+        await prog.finish("✂️ আপনার স্মার্ট লিংক", code(short_shown), "(ট্যাপ করলে কপি হবে)")
+        await say(msg, "✅ ফাইনাল লিংক রেডি", *final_lines, kb=final_kb)
+    else:
+        await prog.finish("✅ ফাইনাল লিংক রেডি", *final_lines, kb=final_kb)
 
     r = remaining(uid)
     if r is not None:
@@ -825,13 +934,13 @@ async def add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await say(msg, "🔒 সীমা শেষ", f"ট্রায়ালে সর্বোচ্চ {FREE_LINKS}টা লিংক সেভ করা যায়।",
                   "পুরোনোটা মুছুন বা প্রিমিয়াম নিন।", "", *plans_lines(), kb=plans_keyboard())
         return ConversationHandler.END
-    await say(msg, "📌 লিংক সেভ", "লিংকের টাইটেল লিখুন", "(যেমন: Avatar মুভি) ✏️")
+    await say(msg, "📌 স্মার্ট লিংক সেভ", "স্মার্ট লিংকের নাম লিখুন", "(যেমন: My Offer) ✏️")
     return ADD_TITLE
 
 
 async def add_title(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data["new_title"] = update.message.text.strip()[:60]
-    await say(update.message, "📌 লিংক সেভ", "এবার লিংকটা পাঠান 🔗")
+    await say(update.message, "📌 স্মার্ট লিংক সেভ", "এবার আপনার স্মার্ট লিংকটা পাঠান 🔗")
     return ADD_URL
 
 
@@ -850,7 +959,7 @@ async def add_url(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await say(m, "⚠️ সেভ হয়নি", h(str(e)[:200]))
         return WAIT_PHOTO
-    await say(m, "✅ লিংক সেভ হয়েছে", f"এখন মোট {len(links)}টা লিংক আছে।")
+    await say(m, "✅ স্মার্ট লিংক সেভ হয়েছে", f"এখন মোট {len(links)}টা স্মার্ট লিংক আছে।")
     if ctx.user_data.get("pid"):
         await ask_link(m, uid)
         return WAIT_LINK
@@ -862,7 +971,7 @@ async def links_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     links = load_links(update.effective_user.id)
     if not links:
-        await say(msg, "🔗 My Links", "কোনো লিংক সেভ নেই।", "☰ More → Save Link দিয়ে যোগ করুন।")
+        await say(msg, "🔗 My Links", "কোনো স্মার্ট লিংক সেভ নেই।", "☰ More → Save Link দিয়ে যোগ করুন।")
         return
     lines = []
     for i, l in enumerate(links):
@@ -1125,43 +1234,408 @@ async def reject_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                  f"অ্যাডমিনের সাথে যোগাযোগ করুন: {h(ADMIN_USERNAME)}")
 
 
-# ================= অ্যাডমিন কমান্ড =================
-ABOUT_LINES = [
-    "<b>👑 শুধু অ্যাডমিন:</b>",
-    "/about — এই তালিকা",
-    "/adduser ID — ইউজার যোগ (সীমাহীন)",
-    "/removeuser ID — ইউজার সরানো (সব অ্যাক্সেস বন্ধ)",
-    "/users — সব ইউজার ও মেয়াদ",
-    "/grant ID দিন — হাতে প্রিমিয়াম (যেমন /grant 123456 15)",
-    "/revoke ID — প্রিমিয়াম বাতিল",
-    "/testchannel — ইনভয়েস চ্যানেল ঠিক আছে কিনা পরীক্ষা",
+# ================= অ্যাডমিন প্যানেল (সবকিছু বাটনে) =================
+PAGE_SIZE = 8
+CATS = [("free", "🆓 Free"), ("trial", "🎁 Trial"), ("premium", "💎 Premium"),
+        ("paused", "⏸ Paused"), ("added", "✅ Added"), ("blocked", "⛔ Blocked")]
+CAT_LABEL = dict(CATS)
+
+
+def member_name(uid):
+    return (load_members().get(str(uid)) or {}).get("name") or "—"
+
+
+def category(uid):
+    if is_blocked(uid):
+        return "blocked"
+    d = load_users()
+    if uid in d["users"]:
+        return "added"
+    if is_premium(uid):
+        return "premium"
+    if str(uid) in d["paused"]:
+        return "paused"
+    if trial_running(uid):
+        return "trial"
+    return "free"
+
+
+def all_user_ids():
+    d = load_users()
+    ids = {int(k) for k in load_members()} | set(d["users"]) | {int(k) for k in d["premium"]} \
+        | {int(k) for k in d["paused"]}
+    ids.discard(ADMIN_ID)
+    return sorted(ids)
+
+
+def category_counts():
+    c = {k: 0 for k, _ in CATS}
+    for i in all_user_ids():
+        c[category(i)] += 1
+    return c
+
+
+def fdate(s):
+    try:
+        return datetime.fromisoformat(s).strftime("%d %b %Y")
+    except Exception:
+        return "—"
+
+
+def status_text(uid):
+    cat = category(uid)
+    d = load_users()
+    if cat == "blocked":
+        return "⛔ ব্লক করা"
+    if cat == "added":
+        return "✅ অ্যাডেড ইউজার — সীমাহীন"
+    if cat == "premium":
+        return f"💎 প্রিমিয়াম — {fmt(premium_until(uid))} পর্যন্ত"
+    if cat == "paused":
+        return f"⏸ প্রিমিয়াম বন্ধ (ফিরিয়ে দিলে {days_txt(d['paused'][str(uid)])} পাবে)"
+    if cat == "trial":
+        return f"🎁 ট্রায়াল — {days_left(uid)} দিন বাকি"
+    return "🆓 ফ্রি" + (" (ট্রায়াল শেষ)" if trial_used(uid) else "")
+
+
+def panel_home():
+    c = category_counts()
+    lines = [f"👥 মোট ইউজার: <b>{sum(c.values())}</b>", "",
+             f"🆓 ফ্রি: {c['free']}   🎁 ট্রায়াল: {c['trial']}",
+             f"💎 প্রিমিয়াম: {c['premium']}   ⏸ বন্ধ: {c['paused']}",
+             f"✅ অ্যাডেড: {c['added']}   ⛔ ব্লক: {c['blocked']}", "",
+             "নিচের বাটন থেকে বেছে নিন 👇"]
+    kb = IKM([
+        [IKB("👥 Users", callback_data="a:users"), IKB("📊 Stats", callback_data="a:stats")],
+        [IKB("➕ Add User", callback_data="a:add"), IKB("🔎 Find User", callback_data="a:find")],
+        [IKB("📢 Broadcast", callback_data="a:bc"), IKB("💳 Invoice Channel", callback_data="a:chan")],
+        [IKB("ℹ️ Help", callback_data="a:help"), IKB("🛑 Stop Bot", callback_data="a:stop")],
+    ])
+    return "🛠 ADMIN PANEL", lines, kb
+
+
+def stats_view():
+    c = category_counts()
+    total_links = sum(v.get("count", 0) for v in _usage().values() if v.get("date") == today())
+    lines = [f"👥 মোট ইউজার: {sum(c.values())}", f"🆓 ফ্রি: {c['free']}", f"🎁 ট্রায়াল: {c['trial']}",
+             f"💎 প্রিমিয়াম: {c['premium']}", f"⏸ প্রিমিয়াম বন্ধ: {c['paused']}",
+             f"✅ অ্যাডেড (সীমাহীন): {c['added']}", f"⛔ ব্লক: {c['blocked']}", "",
+             f"🔗 আজ ফ্রি/ট্রায়াল ইউজারদের বানানো লিংক: {total_links}", "",
+             f"⚙️ ফ্রি: দিনে {PUBLIC_DAILY}টা · ট্রায়াল {FREE_DAYS} দিন: দিনে {FREE_DAILY}টা, {FREE_LINKS}টা সেভ",
+             f"💎 ১৫ দিন ${PLANS[15][1]} (৳{bdt(15)}) · 👑 ১ মাস ${PLANS[30][1]} (৳{bdt(30)})"]
+    return "📊 STATS", lines, IKM([[IKB("⬅ Panel", callback_data="a:home")]])
+
+
+def users_view():
+    c = category_counts()
+    lines = [f"{label}: <b>{c[k]}</b> জন" for k, label in CATS] + ["", "কোন তালিকা দেখবেন? 👇"]
+    rows, row = [], []
+    for k, label in CATS:
+        row.append(IKB(f"{label} ({c[k]})", callback_data=f"a:ls:{k}:0"))
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    rows.append([IKB("⬅ Panel", callback_data="a:home")])
+    return "👥 USERS", lines, IKM(rows)
+
+
+def list_view(cat, page):
+    ids = [i for i in all_user_ids() if category(i) == cat]
+    total = len(ids)
+    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = min(max(page, 0), pages - 1)
+    chunk = ids[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    lines = [f"মোট: {total} জন · পেজ {page + 1}/{pages}", ""]
+    if not chunk:
+        lines.append("এই তালিকায় কেউ নেই।")
+    for n, i in enumerate(chunk, start=page * PAGE_SIZE + 1):
+        extra = ""
+        if cat == "premium":
+            extra = f" · {h(fdate(load_users()['premium'].get(str(i), '')))} পর্যন্ত"
+        lines.append(f"{n}. {h(member_name(i)[:25])} — {code(i)}{extra}")
+    rows = [[IKB(f"👤 {member_name(i)[:18]} · {i}", callback_data=f"a:u:{i}")] for i in chunk]
+    nav = []
+    if page > 0:
+        nav.append(IKB("◀ Prev", callback_data=f"a:ls:{cat}:{page - 1}"))
+    if page < pages - 1:
+        nav.append(IKB("Next ▶", callback_data=f"a:ls:{cat}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([IKB("⬅ Back", callback_data="a:users")])
+    return f"{CAT_LABEL[cat]} LIST", lines, IKM(rows)
+
+
+def user_view(uid):
+    d = load_users()
+    mem = load_members().get(str(uid)) or {}
+    handle = f"@{mem['username']}" if mem.get("username") else "—"
+    cat = category(uid)
+    lines = [f"👤 {h(mem.get('name') or '—')}", f"🆔 {code(uid)}  {h(handle)}", f"📌 {h(status_text(uid))}",
+             f"📅 জয়েন: {h(fdate(mem.get('first', '')))}", f"👁 শেষ দেখা: {h(fdate(mem.get('last', '')))}"]
+    rows = []
+    rows.append([IKB("✅ Unblock", callback_data=f"a:d:unblock:{uid}")] if cat == "blocked"
+                else [IKB("⛔ Block", callback_data=f"a:d:block:{uid}")])
+    rows.append([IKB("🗑 Remove Unlimited Access", callback_data=f"a:d:remove:{uid}")] if uid in d["users"]
+                else [IKB("✅ Add (Unlimited)", callback_data=f"a:d:add:{uid}")])
+    if is_premium(uid):
+        rows.append([IKB("⏸ Suspend Premium", callback_data=f"a:d:suspend:{uid}")])
+    if str(uid) in d["paused"]:
+        rows.append([IKB(f"▶️ Restore Premium ({days_txt(d['paused'][str(uid)])})", callback_data=f"a:d:restore:{uid}")])
+    rows.append([IKB("💎 +15 Days", callback_data=f"a:d:g15:{uid}"), IKB("👑 +30 Days", callback_data=f"a:d:g30:{uid}")])
+    rows.append([IKB("🗑 Delete Data", callback_data=f"a:cf:delete:{uid}")])
+    rows.append([IKB("⬅ Back", callback_data=f"a:ls:{cat}:0")])
+    return "👤 USER", lines, IKM(rows)
+
+
+async def render(q, title, lines, kb):
+    """একই মেসেজ এডিট করে দেখায় (মেসেজ জমে না)।"""
+    try:
+        await q.message.edit_text(box(title, *lines), parse_mode="HTML", reply_markup=kb,
+                                  disable_web_page_preview=True)
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            return
+        await say(q.message, title, *lines, kb=kb)
+
+
+async def admin_do(ctx, action, uid, days=None):
+    """একটা অ্যাডমিন কাজ করে, ইউজারকে নোটিস পাঠায়, ফলাফলের লাইন ফেরত দেয়।"""
+    if uid == ADMIN_ID:
+        return ["⚠️ অ্যাডমিনের উপর এই কাজ করা যায় না।"]
+    d = load_users()
+    name = h(member_name(uid))
+    sup = f"সাপোর্ট: {h(ADMIN_USERNAME)}"
+    if action == "add":
+        if uid in d["users"]:
+            return [f"ℹ️ {name} ({uid}) আগেই যোগ করা আছে।"]
+        d["users"].append(uid)
+        save_users(d)
+        res = [f"✅ ইউজার যোগ হয়েছে: {name}", f"🆔 {code(uid)}", "সীমাহীন অ্যাক্সেস চালু।"]
+        await notify(ctx, uid, "✅ অ্যাক্সেস চালু", "আপনাকে সীমাহীন অ্যাক্সেস দেওয়া হয়েছে।", "/start চাপুন।")
+    elif action == "remove":
+        if uid not in d["users"]:
+            return [f"ℹ️ {name} ({uid}) অ্যাডেড তালিকায় নেই।"]
+        d["users"] = [x for x in d["users"] if x != uid]
+        save_users(d)
+        res = [f"🗑 সীমাহীন অ্যাক্সেস সরানো হয়েছে: {name}", f"🆔 {code(uid)}"]
+        await notify(ctx, uid, "⛔ অ্যাক্সেস বন্ধ", "আপনার সীমাহীন অ্যাক্সেস বন্ধ করা হয়েছে।", sup)
+    elif action == "suspend":
+        secs = suspend_premium(uid)
+        if secs is None:
+            return [f"ℹ️ {name} ({uid})-এর চালু প্রিমিয়াম নেই।"]
+        res = [f"⏸ প্রিমিয়াম বন্ধ করা হয়েছে: {name}", f"ফিরিয়ে দিলে বাকি {days_txt(secs)} পাবে।"]
+        await notify(ctx, uid, "⏸ প্রিমিয়াম বন্ধ", "আপনার প্রিমিয়াম সাময়িক বন্ধ করা হয়েছে।",
+                     f"ফিরিয়ে দিলে বাকি {days_txt(secs)} পাবেন।", sup)
+    elif action == "restore":
+        r = restore_premium(uid)
+        if r is None:
+            return [f"ℹ️ {name} ({uid})-এর বন্ধ করা প্রিমিয়াম নেই।"]
+        new, secs = r
+        res = [f"▶️ প্রিমিয়াম ফিরিয়ে দেওয়া হয়েছে: {name}", f"বাকি {days_txt(secs)}, মেয়াদ {h(fmt(new))}"]
+        await notify(ctx, uid, "▶️ প্রিমিয়াম ফিরে এসেছে", f"আপনার বাকি {days_txt(secs)} আবার চালু হয়েছে।",
+                     f"মেয়াদ {fmt(new)} পর্যন্ত।")
+    elif action == "grant":
+        new = grant_premium(uid, days)
+        res = [f"💎 প্রিমিয়াম দেওয়া হয়েছে: {name}", f"+{days} দিন, মেয়াদ {h(fmt(new))}"]
+        await notify(ctx, uid, "💎 প্রিমিয়াম চালু", f"{days} দিন যোগ হয়েছে।", f"মেয়াদ {fmt(new)} পর্যন্ত।")
+    elif action == "block":
+        set_blocked(uid, True)
+        res = [f"⛔ ব্লক করা হয়েছে: {name}", f"🆔 {code(uid)}"]
+        await notify(ctx, uid, "⛔ আপনাকে ব্লক করা হয়েছে", "আপনি এখন বট ব্যবহার করতে পারবেন না।",
+                     f"প্রয়োজনে সাপোর্টে কথা বলুন: {h(ADMIN_USERNAME)}")
+    elif action == "unblock":
+        set_blocked(uid, False)
+        res = [f"✅ আনব্লক করা হয়েছে: {name}", f"🆔 {code(uid)}"]
+        await notify(ctx, uid, "✅ আনব্লক করা হয়েছে", "আপনার ব্লক খুলে দেওয়া হয়েছে।", "/start চাপুন।")
+    elif action == "delete":
+        wipe_user(uid)
+        res = [f"🗑 ডেটা মুছে ফেলা হয়েছে: {name}", f"🆔 {code(uid)}"]
+        await notify(ctx, uid, "🗑 ডেটা মুছে ফেলা হয়েছে", "আপনার সব ডেটা মুছে ফেলা হয়েছে।", sup)
+    else:
+        return ["⚠️ অজানা কাজ"]
+    try:
+        await asyncio.to_thread(git_push, f"admin {action} {uid}")
+    except Exception:
+        res.append("⚠️ GitHub-এ সেভ হয়নি, একটু পরে আবার চেষ্টা করুন।")
+    return res
+
+
+async def admin_panel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await say(update.effective_message, "⛔ অনুমতি নেই", "এটা শুধু অ্যাডমিনের জন্য।")
+        return
+    ctx.user_data.pop("await_admin", None)
+    title, lines, kb = panel_home()
+    await say(update.effective_message, title, *lines, kb=kb)
+
+
+HELP_LINES = [
+    "সবকিছু /admin প্যানেলের বাটনেই আছে। চাইলে টাইপ করেও চালাতে পারেন:",
+    "",
+    "/adduser ID — সীমাহীন ইউজার যোগ",
+    "/removeuser ID — সীমাহীন অ্যাক্সেস সরানো",
+    "/grant ID দিন — প্রিমিয়াম দেওয়া",
+    "/revoke ID — প্রিমিয়াম বন্ধ (বাকি দিন জমা থাকে)",
+    "/restore ID — বন্ধ প্রিমিয়াম ফিরিয়ে দেওয়া",
+    "/block ID — ব্লক · /unblock ID — আনব্লক",
+    "/users — ইউজার তালিকা",
+    "/testchannel — ইনভয়েস চ্যানেল পরীক্ষা",
     "/stop — বট বন্ধ",
     "",
-    "<b>👤 সবার জন্য (বাটনেও আছে):</b>",
-    "/start — শুরু ও মেনু",
-    "/status — আমার প্ল্যান",
-    "/premium — প্রিমিয়াম প্ল্যান",
-    "/myid — আমার ID",
-    "/addlink — লিংক সেভ",
-    "/links — সেভ করা লিংক",
-    "/cancel — বাতিল",
-    "",
-    "<b>⌨️ নিচের বাটন:</b> ✨ New Link · 📊 My Plan · 👑 Premium · ☰ More",
-    "<b>☰ More:</b> 📌 Save Link · 🔗 My Links · ✏️ Custom Title 💎 · 🆔 My ID · 💬 Support",
-    "",
-    "<b>💎 প্ল্যান:</b>",
-    f"🆓 ফ্রি: দিনে {PUBLIC_DAILY}টা (PUBLIC_DAILY)",
-    f"🎁 {FREE_DAYS} দিনের ট্রায়াল: দিনে {FREE_DAILY}টা, {FREE_LINKS}টা সেভ",
-    "💎 ১৫ দিন $1 (৳127) · 👑 ১ মাস $2 (৳254)",
-    "পেমেন্ট: Stars (অটো, সাথে সাথে চালু) · bKash/Nagad/Binance Pay (ইনভয়েস চ্যানেলে যায়, ✅ Approve চাপলেই চালু)",
+    "প্রতিটা কাজের পর ইউজার নিজে নোটিস পায়।",
 ]
 
 
-@admin_only
-async def about(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await say(update.effective_message, "🛠 অ্যাডমিন কমান্ড", *ABOUT_LINES)
+async def admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id != ADMIN_ID:
+        await q.answer("⛔ শুধু অ্যাডমিন", show_alert=True)
+        return
+    await q.answer()
+    p = q.data.split(":")
+    cmd = p[1]
+    back = IKM([[IKB("⬅ Panel", callback_data="a:home")]])
+    if cmd == "home":
+        ctx.user_data.pop("await_admin", None)
+        await render(q, *panel_home())
+    elif cmd == "stats":
+        await render(q, *stats_view())
+    elif cmd == "users":
+        await render(q, *users_view())
+    elif cmd == "ls":
+        await render(q, *list_view(p[2], int(p[3])))
+    elif cmd == "u":
+        await render(q, *user_view(int(p[2])))
+    elif cmd == "d":
+        act, uid = p[2], int(p[3])
+        res = await (admin_do(ctx, "grant", uid, 15) if act == "g15" else
+                     admin_do(ctx, "grant", uid, 30) if act == "g30" else admin_do(ctx, act, uid))
+        if act == "delete":
+            title, lines, kb = users_view()
+            await render(q, "✅ সম্পন্ন", [*res, "", *lines], kb)
+        else:
+            title, lines, kb = user_view(uid)
+            await render(q, title, [*res, "", *lines], kb)
+    elif cmd == "cf":
+        uid = int(p[3])
+        await render(q, "⚠️ নিশ্চিত করুন", [f"{h(member_name(uid))} — {code(uid)}", "এর সব ডেটা মুছে ফেলবেন?", "এটা ফেরানো যাবে না।"],
+                     IKM([[IKB("✅ Yes, Delete", callback_data=f"a:d:delete:{uid}"),
+                           IKB("❌ Cancel", callback_data=f"a:u:{uid}")]]))
+    elif cmd == "add":
+        ctx.user_data["await_admin"] = "add"
+        await render(q, "➕ ADD USER", ["যে ইউজারকে সীমাহীন অ্যাক্সেস দেবেন তার", "Telegram ID পাঠান 👇",
+                                       "(ইউজার /myid দিলে নিজের ID দেখতে পাবে)"], back)
+    elif cmd == "find":
+        ctx.user_data["await_admin"] = "find"
+        await render(q, "🔎 FIND USER", ["ইউজারের Telegram ID পাঠান 👇"], back)
+    elif cmd == "bc":
+        ctx.user_data["await_admin"] = "bc"
+        await render(q, "📢 BROADCAST", ["সবাইকে যে মেসেজ পাঠাতে চান সেটা লিখে পাঠান 👇",
+                                        "(ব্লক করা ইউজাররা পাবে না)"], back)
+    elif cmd == "bcgo":
+        text = ctx.user_data.pop("bc_text", None)
+        if not text:
+            await render(q, "⚠️ মেসেজ নেই", ["আবার 📢 Broadcast থেকে শুরু করুন।"], back)
+            return
+        ids = [i for i in all_user_ids() if not is_blocked(i)]
+        await render(q, "📢 পাঠানো হচ্ছে...", [f"{len(ids)} জনকে পাঠানো হচ্ছে, অপেক্ষা করুন..."], None)
+        ok = fail = 0
+        for i in ids:
+            try:
+                await ctx.bot.send_message(i, box("📢 নোটিস", *[h(x) for x in text.splitlines()]), parse_mode="HTML")
+                ok += 1
+            except Exception:
+                fail += 1
+            await asyncio.sleep(0.06)
+        await render(q, "✅ ব্রডকাস্ট শেষ", [f"পৌঁছেছে: {ok}", f"পৌঁছায়নি: {fail}"], back)
+    elif cmd == "bcno":
+        ctx.user_data.pop("bc_text", None)
+        await render(q, "❌ বাতিল", ["ব্রডকাস্ট বাতিল করা হয়েছে।"], back)
+    elif cmd == "chan":
+        st = await channel_status(ctx.bot)
+        if st.startswith("✅"):
+            try:
+                await ctx.bot.send_message(PAY_CHANNEL, box("🧪 TEST", f"🤖 {h(BOT_NAME)}", "চ্যানেল কানেকশন ঠিক আছে ✅"),
+                                           parse_mode="HTML")
+            except Exception as e:
+                st = "❌ " + explain_error(e)
+        await render(q, "💳 ইনভয়েস চ্যানেল", [h(st), "", f"চ্যানেল ID: {code(PAY_CHANNEL) if PAY_CHANNEL else 'সেট নেই'}"], back)
+    elif cmd == "help":
+        await render(q, "ℹ️ HELP", HELP_LINES, back)
+    elif cmd == "stop":
+        await render(q, "🛑 বট বন্ধ করবেন?", ["বট বন্ধ হলে আবার GitHub Actions থেকে চালাতে হবে।"],
+                     IKM([[IKB("✅ Yes, Stop", callback_data="a:stopgo"), IKB("❌ Cancel", callback_data="a:home")]]))
+    elif cmd == "stopgo":
+        await render(q, "🛑 বট বন্ধ", ["আবার চালাতে GitHub Actions থেকে Run করুন।"], None)
+        os._exit(0)
 
 
+async def admin_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """অ্যাডমিন যখন প্যানেলে ID বা ব্রডকাস্টের লেখা পাঠায়।"""
+    u = update.effective_user
+    if not u or u.id != ADMIN_ID or not update.message or not update.message.text:
+        return
+    flag = ctx.user_data.get("await_admin")
+    if not flag:
+        return
+    msg = update.message
+    t = msg.text.strip()
+    if flag in ("add", "find"):
+        try:
+            uid = int(t)
+        except ValueError:
+            await say(msg, "⚠️ ভুল ID", "শুধু সংখ্যা পাঠান (Telegram ID)।")
+            raise ApplicationHandlerStop
+        ctx.user_data.pop("await_admin", None)
+        res = await admin_do(ctx, "add", uid) if flag == "add" else []
+        title, lines, kb = user_view(uid)
+        await say(msg, title, *res, *([""] if res else []), *lines, kb=kb)
+    elif flag == "bc":
+        ctx.user_data.pop("await_admin", None)
+        ctx.user_data["bc_text"] = t
+        n = len([i for i in all_user_ids() if not is_blocked(i)])
+        await say(msg, "📢 প্রিভিউ", *[h(x) for x in t.splitlines()[:30]], "", f"প্রাপক: {n} জন",
+                  kb=IKM([[IKB("✅ Send to All", callback_data="a:bcgo"), IKB("❌ Cancel", callback_data="a:bcno")]]))
+    raise ApplicationHandlerStop
+
+
+_BLOCK_NOTICE = {}
+_TASKS = set()
+
+
+async def _bg_push(msg):
+    try:
+        await asyncio.to_thread(git_push, msg)
+    except Exception:
+        pass
+
+
+async def guard(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """প্রতিটা আপডেটে আগে চলে: সদস্য নথিভুক্ত করে, ব্লক করা হলে থামিয়ে দেয়।"""
+    u = update.effective_user
+    if not u or u.is_bot:
+        return
+    if touch_member(u):
+        t = asyncio.create_task(_bg_push(f"member {u.id}"))
+        _TASKS.add(t)
+        t.add_done_callback(_TASKS.discard)
+    if u.id == ADMIN_ID or not is_blocked(u.id):
+        return
+    if update.callback_query:
+        await update.callback_query.answer("⛔ আপনাকে ব্লক করা হয়েছে।", show_alert=True)
+    elif update.pre_checkout_query:
+        await update.pre_checkout_query.answer(ok=False, error_message="You are blocked.")
+    elif update.effective_message:
+        t = time.time()
+        if t - _BLOCK_NOTICE.get(u.id, 0) > 10:
+            _BLOCK_NOTICE[u.id] = t
+            await say(update.effective_message, "⛔ আপনাকে ব্লক করা হয়েছে", "আপনি এখন বট ব্যবহার করতে পারবেন না।",
+                      f"প্রয়োজনে সাপোর্টে কথা বলুন: {h(ADMIN_USERNAME)}")
+    raise ApplicationHandlerStop
+
+
+# ---- টাইপ করেও চালানোর কমান্ড (একই কাজ, বাটনের বিকল্প) ----
 def _target(ctx):
     try:
         return int(ctx.args[0])
@@ -1169,83 +1643,40 @@ def _target(ctx):
         return None
 
 
-@admin_only
-async def adduser(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    uid = _target(ctx)
-    if not uid:
-        await say(msg, "ℹ️ ব্যবহার", "/adduser 123456789")
-        return
-    d = load_users()
-    if uid in d["users"]:
-        await say(msg, "ℹ️ আগেই আছে", "এই ইউজার আগেই যোগ করা আছে।")
-        return
-    d["users"].append(uid)
-    save_users(d)
-    await asyncio.to_thread(git_push, f"add user {uid}")
-    await say(msg, "✅ ইউজার যোগ হয়েছে", f"ID: {uid}")
-    await notify(ctx, uid, "✅ অ্যাক্সেস চালু", "আপনাকে বট ব্যবহারের অনুমতি দেওয়া হয়েছে।", "/start চাপুন।")
+def _mk(action, usage):
+    @admin_only
+    async def cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        uid = _target(ctx)
+        if not uid:
+            await say(update.effective_message, "ℹ️ ব্যবহার", usage)
+            return
+        await say(update.effective_message, "✅ ফলাফল", *(await admin_do(ctx, action, uid)))
+    return cmd
 
 
-@admin_only
-async def removeuser(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    uid = _target(ctx)
-    if not uid:
-        await say(msg, "ℹ️ ব্যবহার", "/removeuser 123456789")
-        return
-    d = load_users()
-    found = uid in d["users"] or str(uid) in d["premium"]
-    d["users"] = [x for x in d["users"] if x != uid]
-    d["premium"].pop(str(uid), None)
-    save_users(d)
-    await asyncio.to_thread(git_push, f"remove user {uid}")
-    await say(msg, "🗑️ ইউজার সরানো" if found else "ℹ️ তালিকায় নেই", f"ID: {uid}")
-    if found:
-        await notify(ctx, uid, "⛔ অ্যাক্সেস বন্ধ", "আপনার বট অ্যাক্সেস বন্ধ করা হয়েছে।")
-
-
-@admin_only
-async def users_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    d = load_users()
-    lines = [f"✅ {u} — সীমাহীন ইউজার" for u in d["users"]]
-    for u, exp in d["premium"].items():
-        try:
-            dt = datetime.fromisoformat(exp)
-            state = f"মেয়াদ {fmt(dt)}" + ("" if dt > now() else " (শেষ)")
-        except Exception:
-            state = "?"
-        lines.append(f"💎 {u} — প্রিমিয়াম, {h(state)}")
-    await say(update.effective_message, "👥 ইউজার তালিকা", *(lines or ["কোনো ইউজার নেই। /adduser দিয়ে যোগ করুন।"]))
+cmd_add = _mk("add", "/adduser 123456789")
+cmd_remove = _mk("remove", "/removeuser 123456789")
+cmd_suspend = _mk("suspend", "/revoke 123456789")
+cmd_restore = _mk("restore", "/restore 123456789")
+cmd_block = _mk("block", "/block 123456789")
+cmd_unblock = _mk("unblock", "/unblock 123456789")
 
 
 @admin_only
 async def grant_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
     try:
         uid, days = int(ctx.args[0]), int(ctx.args[1])
         assert 1 <= days <= 3650
     except Exception:
-        await say(msg, "ℹ️ ব্যবহার", "/grant 123456789 15")
+        await say(update.effective_message, "ℹ️ ব্যবহার", "/grant 123456789 15")
         return
-    new = grant_premium(uid, days)
-    await asyncio.to_thread(git_push, f"grant {uid}")
-    await say(msg, "💎 প্রিমিয়াম দেওয়া হয়েছে", f"ID: {uid}", f"মেয়াদ {fmt(new)}")
-    await notify(ctx, uid, "💎 প্রিমিয়াম চালু", f"মেয়াদ {fmt(new)} পর্যন্ত।", "/start চাপুন।")
+    await say(update.effective_message, "✅ ফলাফল", *(await admin_do(ctx, "grant", uid, days)))
 
 
 @admin_only
-async def revoke_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    uid = _target(ctx)
-    if not uid:
-        await say(msg, "ℹ️ ব্যবহার", "/revoke 123456789")
-        return
-    d = load_users()
-    had = d["premium"].pop(str(uid), None)
-    save_users(d)
-    await asyncio.to_thread(git_push, f"revoke {uid}")
-    await say(msg, "প্রিমিয়াম বাতিল" if had else "ℹ️ প্রিমিয়াম ছিল না", f"ID: {uid}")
+async def users_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    title, lines, kb = users_view()
+    await say(update.effective_message, title, *lines, kb=kb)
 
 
 @admin_only
@@ -1278,13 +1709,16 @@ async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_start(app):
+    user_cmds = [
+        BotCommand("start", "Start & menu"), BotCommand("addlink", "Save a smart link"),
+        BotCommand("links", "My smart links"), BotCommand("status", "My plan"),
+        BotCommand("premium", "Premium plans"), BotCommand("myid", "My ID"),
+        BotCommand("cancel", "Cancel"),
+    ]
     try:
-        await app.bot.set_my_commands([
-            BotCommand("start", "Start & menu"), BotCommand("addlink", "Save a link"),
-            BotCommand("links", "My saved links"), BotCommand("status", "My plan"),
-            BotCommand("premium", "Premium plans"), BotCommand("myid", "My ID"),
-            BotCommand("cancel", "Cancel"),
-        ])
+        await app.bot.set_my_commands(user_cmds)
+        await app.bot.set_my_commands([BotCommand("admin", "Admin panel")] + user_cmds,
+                                      scope=BotCommandScopeChat(ADMIN_ID))
     except Exception:
         pass
     global BOT_NAME
@@ -1308,12 +1742,16 @@ def main():
     text = filters.TEXT & ~filters.COMMAND
     menu = MessageHandler(MENU_FILTER, menu_router)
     cbm = CallbackQueryHandler(cb_menu, pattern=r"^m:")
+    app.add_handler(TypeHandler(Update, guard), group=-2)               # ব্লক/নথিভুক্তি আগে
+    app.add_handler(MessageHandler(text, admin_text), group=-1)         # অ্যাডমিনের ID/ব্রডকাস্ট ইনপুট
 
-    # অ্যাডমিন
-    for name, fn in (("about", about), ("adduser", adduser), ("removeuser", removeuser),
-                     ("users", users_cmd), ("grant", grant_cmd), ("revoke", revoke_cmd), ("stop", stop),
-                     ("testchannel", testchannel)):
+    # অ্যাডমিন (সব কাজ /admin প্যানেলের বাটনে; টাইপ করেও চলে)
+    for name, fn in (("admin", admin_panel), ("about", admin_panel), ("adduser", cmd_add),
+                     ("removeuser", cmd_remove), ("users", users_cmd), ("grant", grant_cmd),
+                     ("revoke", cmd_suspend), ("restore", cmd_restore), ("block", cmd_block),
+                     ("unblock", cmd_unblock), ("testchannel", testchannel), ("stop", stop)):
         app.add_handler(CommandHandler(name, fn))
+    app.add_handler(CallbackQueryHandler(admin_cb, pattern=r"^a:"))
     app.add_handler(CallbackQueryHandler(approve_cb, pattern=r"^ap:"))
     app.add_handler(CallbackQueryHandler(reject_cb, pattern=r"^rj:"))
 
