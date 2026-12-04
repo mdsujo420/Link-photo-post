@@ -34,6 +34,11 @@ DOLLAR_RATE = float(os.environ.get("DOLLAR_RATE") or 127)   # ১ ডলার =
 BKASH = (os.environ.get("BKASH_NUMBER") or "").strip()
 NAGAD = (os.environ.get("NAGAD_NUMBER") or "").strip()
 BINANCE_ID = (os.environ.get("BINANCE_PAY_ID") or "").strip()
+_ch = (os.environ.get("PAY_CHANNEL_ID") or "").strip()      # ইনভয়েস চ্যানেলের ID (বট অ্যাডমিন হতে হবে)
+try:
+    PAY_CHANNEL = int(_ch) if _ch else None
+except ValueError:
+    PAY_CHANNEL = _ch or None
 METHODS = {
     "bkash": ("📱 bKash", BKASH),
     "nagad": ("📱 Nagad", NAGAD),
@@ -48,7 +53,8 @@ for d in (DOCS / "p", DOCS / "img", DOCS / "go", DATA):
 LINKS_FILE = DATA / "links.json"
 USERS_FILE = DATA / "users.json"
 USAGE_FILE = DATA / "usage.json"
-for f_, init in ((LINKS_FILE, "{}"), (USAGE_FILE, "{}"), (USERS_FILE, '{"users": [], "premium": {}}')):
+INVOICES_FILE = DATA / "invoices.json"
+for f_, init in ((LINKS_FILE, "{}"), (USAGE_FILE, "{}"), (INVOICES_FILE, '{"done": {}}'), (USERS_FILE, '{"users": [], "premium": {}}')):
     if not f_.exists():
         f_.write_text(init, encoding="utf-8")
 
@@ -108,6 +114,37 @@ async def notify(ctx, uid, title, *lines):
         pass
 
 
+class Progress:
+    """লোডিং বার: একটা মেসেজ বারবার এডিট হয়ে ধাপ দেখায়, শেষে ফলাফলে বদলে যায়।"""
+    BAR = ["▱▱▱▱▱", "▰▱▱▱▱", "▰▰▱▱▱", "▰▰▰▱▱", "▰▰▰▰▱", "▰▰▰▰▰"]
+
+    def __init__(self, msg, title):
+        self.msg, self.title, self.m = msg, title, None
+
+    async def start(self, n, text):
+        self.m = await say(self.msg, self.title, f"{self.BAR[n]} {n * 20}%", text)
+
+    async def update(self, n, text):
+        try:
+            await self.m.edit_text(box(self.title, f"{self.BAR[n]} {n * 20}%", text), parse_mode="HTML")
+        except Exception:
+            pass
+
+    async def finish(self, title, *lines, kb=None):
+        try:
+            await self.m.edit_text(box(title, *lines), parse_mode="HTML", reply_markup=kb,
+                                   disable_web_page_preview=True)
+        except Exception:
+            await say(self.msg, title, *lines, kb=kb)
+
+
+async def chat_action(ctx, msg, action):
+    try:
+        await ctx.bot.send_chat_action(msg.chat_id, action)
+    except Exception:
+        pass
+
+
 # ================= ডেটা: ইউজার ও প্রিমিয়াম =================
 def now():
     return datetime.now(timezone.utc)
@@ -151,6 +188,26 @@ def is_premium(uid):
 def is_full(uid):
     """অ্যাডমিন, যোগ করা ইউজার বা প্রিমিয়াম = সীমাহীন।"""
     return uid == ADMIN_ID or uid in load_users()["users"] or is_premium(uid)
+
+
+def invoice_state(inv):
+    try:
+        return json.loads(INVOICES_FILE.read_text(encoding="utf-8")).get("done", {}).get(inv)
+    except Exception:
+        return None
+
+
+def mark_invoice(inv, state):
+    try:
+        d = json.loads(INVOICES_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        d = {}
+    done = d.setdefault("done", {})
+    done[inv] = state
+    if len(done) > 500:                      # পুরোনো রেকর্ড ছেঁটে ফেলা
+        for k in list(done)[:100]:
+            done.pop(k, None)
+    INVOICES_FILE.write_text(json.dumps(d), encoding="utf-8")
 
 
 def grant_premium(uid, days):
@@ -589,20 +646,23 @@ async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await say(m, "⚠️ ছবি নয়", "এটা ছবি নয়, ছবি পাঠান 🖼️")
         return WAIT_PHOTO
 
-    await say(m, "⏳ অপেক্ষা করুন", "ছবিটা লিংকে রূপান্তর করছি...")
+    await chat_action(ctx, m, "upload_photo")
+    prog = Progress(m, "⏳ ছবি প্রসেস হচ্ছে")
+    await prog.start(1, "ছবি নামানো হচ্ছে...")
     pid = secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")
     try:
         f = await ctx.bot.get_file(file_id)
         await f.download_to_drive(DOCS / "img" / f"{pid}.jpg")
+        await prog.update(3, "☁️ ছবির লিংক বানানো হচ্ছে...")
         await asyncio.to_thread(git_push, f"image {pid}")
     except Exception as e:
-        await say(m, "⚠️ ছবি সেভ হয়নি", h(str(e)[:200]), "আবার ছবি পাঠান।")
+        await prog.finish("⚠️ ছবি সেভ হয়নি", h(str(e)[:200]), "আবার ছবি পাঠান।")
         return WAIT_PHOTO
 
     ctx.user_data["pid"] = pid
     ctx.user_data["title"] = None
     cap = (m.caption or "").strip()
-    await say(m, "🖼️ ছবির লিংক", code(f"{BASE}/img/{pid}.jpg"), "(ট্যাপ করলে কপি হবে)")
+    await prog.finish("🖼️ ছবির লিংক রেডি", code(f"{BASE}/img/{pid}.jpg"), "(ট্যাপ করলে কপি হবে)")
 
     if is_full(uid):
         if cap:                                  # ক্যাপশন থাকলে সেটাই শিরোনাম
@@ -658,7 +718,7 @@ async def got_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await q.answer("⏳ Working...")
     links = load_links(q.from_user.id)
     i = int(q.data.split(":")[1])
     if i >= len(links):
@@ -682,16 +742,22 @@ async def finish(msg, ctx, link):
         return WAIT_PHOTO
     uid = ctx.user_data.get("uid", 0)
 
+    await chat_action(ctx, msg, "typing")
+    prog = Progress(msg, "⚙️ ফাইনাল লিংক বানানো হচ্ছে")
+    await prog.start(0, "শুরু হচ্ছে...")
+
+    await prog.update(1, "✂️ লিংক শর্ট করা হচ্ছে...")
+    short_shown = None
     if SHORTEN == "own":
         link = make_own_short(link)
-        await say(msg, "✂️ শর্ট লিংক", code(link), "(ট্যাপ করলে কপি হবে)")
+        short_shown = link
     elif SHORTEN == "ext":
         short = await asyncio.to_thread(shorten, link)
         if short != link:
-            await say(msg, "✂️ শর্ট লিংক", code(short), "(ট্যাপ করলে কপি হবে)")
+            short_shown = short
         link = short
 
-    await say(msg, "🧩 জোড়া লাগাচ্ছি", "ছবির লিংক + শর্ট লিংক মিলিয়ে ফাইনাল লিংক বানাচ্ছি...")
+    await prog.update(2, "🧩 ছবির সাথে জোড়া লাগানো হচ্ছে...")
     title_text = ctx.user_data.get("title") if is_full(uid) else None
     lines = (title_text or "").splitlines()
     title = html.escape(lines[0]) if lines else "Watch Now"
@@ -708,20 +774,26 @@ async def finish(msg, ctx, link):
     (DOCS / "p" / f"{pid}.html").write_text(page, encoding="utf-8")
     if not is_full(uid):
         add_usage(uid, 1)
+
+    await prog.update(3, "☁️ আপলোড করা হচ্ছে...")
     try:
         await asyncio.to_thread(git_push, f"page {pid}")
     except Exception as e:
         if not is_full(uid):
             add_usage(uid, -1)
-        await say(msg, "⚠️ লিংক বানানো যায়নি", h(str(e)[:200]))
+        await prog.finish("⚠️ লিংক বানানো যায়নি", h(str(e)[:200]))
         return WAIT_PHOTO
+    await prog.update(4, "প্রায় শেষ...")
 
     ctx.user_data.pop("pid", None)
     ctx.user_data.pop("title", None)
-    await say(msg, "✅ ফাইনাল লিংক রেডি",
-              "🔗 ফাইনাল লিংক (ট্যাপ করলেই কপি):", code(url), "",
-              "📌 যেখানে খুশি পেস্ট করুন", "⏳ লাইভ হতে ১-২ মিনিট লাগতে পারে",
-              kb=IKM([[IKB("🌐 Open Link", url=url), IKB("✨ New Link", callback_data="m:new")]]))
+    out = []
+    if short_shown:
+        out += ["✂️ শর্ট লিংক:", code(short_shown), ""]
+    out += ["🔗 ফাইনাল লিংক (ট্যাপ করলেই কপি):", code(url), "",
+            "📌 যেখানে খুশি পেস্ট করুন", "⏳ লাইভ হতে ১-২ মিনিট লাগতে পারে"]
+    await prog.finish("✅ ফাইনাল লিংক রেডি", *out,
+                      kb=IKM([[IKB("🌐 Open Link", url=url), IKB("✨ New Link", callback_data="m:new")]]))
 
     r = remaining(uid)
     if r is not None:
@@ -861,8 +933,12 @@ async def paid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         pass
     await say(update.message, "🎉 পেমেন্ট সফল!", f"প্রিমিয়াম চালু, মেয়াদ {fmt(new)} পর্যন্ত।", "", "এখন ছবি পাঠিয়ে শুরু করুন 🖼️")
     await update.message.reply_text("⌨️ মেনু আপডেট", reply_markup=main_kb(uid))
-    await notify(ctx, ADMIN_ID, "💰 নতুন পেমেন্ট (Stars)", f"ইউজার: {uid}", f"প্ল্যান: {days} দিন, {p.total_amount} ⭐",
-                 f"চার্জ ID: {code(p.telegram_payment_charge_id)}")
+    u = update.effective_user
+    handle = f"@{u.username}" if u.username else "—"
+    receipt = box("🧾 STARS PAYMENT — ✅ AUTO-APPROVED", f"👤 {h(u.full_name)}", f"🆔 {code(uid)}  {h(handle)}",
+                  f"📦 {h(PLANS[days][0])} — {p.total_amount} ⭐", f"🔖 {code(p.telegram_payment_charge_id)}", "",
+                  f"📅 মেয়াদ: {h(fmt(new))}")
+    await post_to_channel(ctx, receipt)
 
 
 def pay_lines(method, days):
@@ -892,22 +968,49 @@ async def pay_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await say(q.message, f"{METHODS[method][0]} — {PLANS[days][0]}", *pay_lines(method, days))
 
 
+async def post_to_channel(ctx, text, photo_id=None, doc_id=None, kb=None):
+    """ইনভয়েস চ্যানেলে পাঠায়। চ্যানেল না থাকলে বা ব্যর্থ হলে অ্যাডমিনের ইনবক্সে পাঠায়।"""
+    for target in ([PAY_CHANNEL] if PAY_CHANNEL else []) + [ADMIN_ID]:
+        try:
+            if photo_id:
+                return await ctx.bot.send_photo(target, photo_id, caption=text, parse_mode="HTML", reply_markup=kb)
+            if doc_id:
+                return await ctx.bot.send_document(target, doc_id, caption=text, parse_mode="HTML", reply_markup=kb)
+            return await ctx.bot.send_message(target, text, parse_mode="HTML", reply_markup=kb,
+                                              disable_web_page_preview=True)
+        except Exception as e:
+            if target == ADMIN_ID:
+                raise
+            await notify(ctx, ADMIN_ID, "⚠️ চ্যানেলে পাঠানো যায়নি",
+                         f"PAY_CHANNEL_ID ঠিক আছে কিনা এবং বট চ্যানেলের অ্যাডমিন কিনা দেখুন।", h(str(e)[:150]),
+                         "ইনভয়েস আপাতত আপনার ইনবক্সে পাঠানো হলো।")
+    return None
+
+
 async def send_proof(update: Update, ctx: ContextTypes.DEFAULT_TYPE, info):
     m = update.message
     u = update.effective_user
     days, method = info["days"], info["method"]
     name, usd, _ = PLANS[days]
-    kb = IKM([[IKB("✅ Approve", callback_data=f"ap:{u.id}:{days}"), IKB("❌ Reject", callback_data=f"rj:{u.id}")]])
-    cap = (f"💳 পেমেন্ট প্রুফ\nইউজার: {u.full_name} (ID {u.id})\n"
-           f"প্ল্যান: {name} — ${usd} (৳{bdt(days)})\nপদ্ধতি: {METHODS[method][0]}")
+    inv = "INV-" + secrets.token_hex(3).upper()
+    handle = f"@{u.username}" if u.username else "—"
+    lines = [f"👤 {h(u.full_name)}", f"🆔 {code(u.id)}  {h(handle)}",
+             f"📦 {h(name)} — ${usd} (৳{bdt(days)})", f"💳 {h(METHODS[method][0])}"]
+    photo_id = doc_id = None
     if m.photo:
-        await ctx.bot.send_photo(ADMIN_ID, m.photo[-1].file_id, caption=cap, reply_markup=kb)
+        photo_id = m.photo[-1].file_id
+        lines.append("🖼️ প্রুফ: স্ক্রিনশট (ওপরে)")
     elif m.document:
-        await ctx.bot.send_document(ADMIN_ID, m.document.file_id, caption=cap, reply_markup=kb)
+        doc_id = m.document.file_id
+        lines.append("📎 প্রুফ: ফাইল (ওপরে)")
     else:
-        await ctx.bot.send_message(ADMIN_ID, cap + f"\nTrxID/Order ID: {m.text.strip()[:200]}", reply_markup=kb)
-    await say(m, "✅ পাঠানো হয়েছে", "পেমেন্টের তথ্য অ্যাডমিনের কাছে পাঠানো হয়েছে।",
-              "অনুমোদন হলেই চালু হবে, আমি জানিয়ে দেব।", f"দেরি হলে অ্যাডমিনকে মেসেজ দিন: {h(ADMIN_USERNAME)}")
+        lines.append(f"🔖 TrxID/Order ID: {code((m.text or '').strip()[:200])}")
+    lines += ["", f"🕒 {h(now().strftime('%d %b %Y %H:%M'))} UTC", "⏳ <b>PENDING</b>"]
+    kb = IKM([[IKB("✅ Approve", callback_data=f"ap:{u.id}:{days}:{inv}"),
+               IKB("❌ Reject", callback_data=f"rj:{u.id}:{inv}")]])
+    await post_to_channel(ctx, box(f"🧾 INVOICE {inv}", *lines), photo_id, doc_id, kb)
+    await say(m, "🧾 ইনভয়েস তৈরি হয়েছে", f"ইনভয়েস নম্বর: {code(inv)}", "অ্যাডমিনের কাছে পাঠানো হয়েছে।",
+              "অনুমোদন হলেই প্রিমিয়াম চালু হবে, আমি জানিয়ে দেব।", "", f"দেরি হলে অ্যাডমিনকে মেসেজ দিন: {h(ADMIN_USERNAME)}")
 
 
 async def proof_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -916,31 +1019,69 @@ async def proof_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await send_proof(update, ctx, info)
 
 
+async def decide_edit(q, status_html):
+    """ইনভয়েস মেসেজের বাটন সরিয়ে নিচে ফলাফল লিখে দেয়।"""
+    msg = q.message
+    try:
+        if msg.photo or msg.document:
+            base = msg.caption_html or ""
+            await q.edit_message_caption(caption=(base + "\n\n" + status_html)[:1024], parse_mode="HTML",
+                                         reply_markup=None)
+        else:
+            base = msg.text_html or ""
+            await q.edit_message_text((base + "\n\n" + status_html)[:4000], parse_mode="HTML",
+                                      reply_markup=None, disable_web_page_preview=True)
+    except Exception:
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+
 async def approve_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
     if q.from_user.id != ADMIN_ID:
+        await q.answer("⛔ শুধু অ্যাডমিন Approve করতে পারবেন।", show_alert=True)
         return
-    _, uid, days = q.data.split(":")
-    new = grant_premium(int(uid), int(days))
+    parts = q.data.split(":")                      # ap:uid:days:inv
+    uid, days = int(parts[1]), int(parts[2])
+    inv = parts[3] if len(parts) > 3 else f"old{uid}{days}{q.message.message_id}"
+    if invoice_state(inv):
+        await q.answer("এই ইনভয়েস আগেই প্রসেস হয়েছে।", show_alert=True)
+        await decide_edit(q, f"ℹ️ আগেই প্রসেস হয়েছে ({h(invoice_state(inv))})")
+        return
+    await q.answer("⏳ প্রিমিয়াম চালু হচ্ছে...")
+    new = grant_premium(uid, days)
+    mark_invoice(inv, "approved")
     try:
         await asyncio.to_thread(git_push, f"premium {uid}")
     except Exception:
         pass
-    await q.edit_message_reply_markup(reply_markup=None)
-    await say(q.message, "✅ অনুমোদিত", f"ইউজার: {uid}", f"{days} দিন, মেয়াদ {fmt(new)}")
-    await notify(ctx, int(uid), "🎉 প্রিমিয়াম চালু!", f"মেয়াদ {fmt(new)} পর্যন্ত।", "ছবি পাঠিয়ে শুরু করুন 🖼️")
+    await decide_edit(q, f"✅ <b>APPROVED</b> — মেয়াদ {h(fmt(new))} পর্যন্ত")
+    await notify(ctx, uid, "🎉 প্রিমিয়াম চালু!", f"ইনভয়েস: {code(inv)}", f"মেয়াদ {fmt(new)} পর্যন্ত।",
+                 "ছবি পাঠিয়ে শুরু করুন 🖼️")
 
 
 async def reject_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
     if q.from_user.id != ADMIN_ID:
+        await q.answer("⛔ শুধু অ্যাডমিন Reject করতে পারবেন।", show_alert=True)
         return
-    uid = int(q.data.split(":")[1])
-    await q.edit_message_reply_markup(reply_markup=None)
-    await say(q.message, "❌ বাতিল", f"ইউজার: {uid}")
-    await notify(ctx, uid, "❌ পেমেন্ট যাচাই হয়নি", "আপনার পেমেন্ট যাচাই করা যায়নি।",
+    parts = q.data.split(":")                      # rj:uid:inv
+    uid = int(parts[1])
+    inv = parts[2] if len(parts) > 2 else f"oldrj{uid}{q.message.message_id}"
+    if invoice_state(inv):
+        await q.answer("এই ইনভয়েস আগেই প্রসেস হয়েছে।", show_alert=True)
+        await decide_edit(q, f"ℹ️ আগেই প্রসেস হয়েছে ({h(invoice_state(inv))})")
+        return
+    await q.answer("❌ বাতিল করা হচ্ছে...")
+    mark_invoice(inv, "rejected")
+    try:
+        await asyncio.to_thread(git_push, f"reject {inv}")
+    except Exception:
+        pass
+    await decide_edit(q, "❌ <b>REJECTED</b>")
+    await notify(ctx, uid, "❌ পেমেন্ট যাচাই হয়নি", f"ইনভয়েস: {code(inv)}", "আপনার পেমেন্ট যাচাই করা যায়নি।",
                  f"অ্যাডমিনের সাথে যোগাযোগ করুন: {h(ADMIN_USERNAME)}")
 
 
@@ -971,7 +1112,7 @@ ABOUT_LINES = [
     f"🆓 ফ্রি: দিনে {PUBLIC_DAILY}টা (PUBLIC_DAILY)",
     f"🎁 {FREE_DAYS} দিনের ট্রায়াল: দিনে {FREE_DAILY}টা, {FREE_LINKS}টা সেভ",
     "💎 ১৫ দিন $1 (৳127) · 👑 ১ মাস $2 (৳254)",
-    "পেমেন্ট: Stars (অটো), bKash, Nagad, Binance Pay (আপনি Approve চাপলে অটো চালু)",
+    "পেমেন্ট: Stars (অটো, সাথে সাথে চালু) · bKash/Nagad/Binance Pay (ইনভয়েস চ্যানেলে যায়, ✅ Approve চাপলেই চালু)",
 ]
 
 
