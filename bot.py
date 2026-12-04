@@ -35,10 +35,13 @@ BKASH = (os.environ.get("BKASH_NUMBER") or "").strip()
 NAGAD = (os.environ.get("NAGAD_NUMBER") or "").strip()
 BINANCE_ID = (os.environ.get("BINANCE_PAY_ID") or "").strip()
 _ch = (os.environ.get("PAY_CHANNEL_ID") or "").strip()      # ইনভয়েস চ্যানেলের ID (বট অ্যাডমিন হতে হবে)
-try:
-    PAY_CHANNEL = int(_ch) if _ch else None
-except ValueError:
-    PAY_CHANNEL = _ch or None
+if _ch.lstrip("-").isdigit():
+    PAY_CHANNEL = int(_ch)
+    if PAY_CHANNEL > 0:                       # -100 ছাড়া দিলে নিজে যোগ করে নেয়
+        PAY_CHANNEL = int("-100" + _ch)
+else:
+    PAY_CHANNEL = _ch or None                 # @channelusername হলেও চলবে
+BOT_NAME = "Link+photo=post"
 METHODS = {
     "bkash": ("📱 bKash", BKASH),
     "nagad": ("📱 Nagad", NAGAD),
@@ -968,23 +971,55 @@ async def pay_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await say(q.message, f"{METHODS[method][0]} — {PLANS[days][0]}", *pay_lines(method, days))
 
 
+def explain_error(e):
+    t = str(e)
+    if "chat not found" in t.lower():
+        return "চ্যানেল পাওয়া যায়নি — ID ভুল (সাধারণত -100 দিয়ে শুরু), অথবা বট চ্যানেলে নেই।"
+    if "not enough rights" in t.lower() or "forbidden" in t.lower():
+        return "বটের অনুমতি নেই — চ্যানেলের Administrators থেকে বটকে 'Post Messages' অনুমতি দিন।"
+    return t[:150]
+
+
+async def channel_status(bot):
+    """ইনভয়েস চ্যানেল ঠিক আছে কিনা পরীক্ষা করে।"""
+    if not PAY_CHANNEL:
+        return "❌ PAY_CHANNEL_ID সেট করা নেই"
+    try:
+        chat = await bot.get_chat(PAY_CHANNEL)
+        me = await bot.get_me()
+        mem = await bot.get_chat_member(PAY_CHANNEL, me.id)
+        if mem.status not in ("administrator", "creator"):
+            return "❌ বট চ্যানেলের অ্যাডমিন নয়"
+        if getattr(mem, "can_post_messages", True) is False:
+            return "❌ বটের 'Post Messages' অনুমতি নেই"
+        return f"✅ {chat.title or chat.id}"
+    except Exception as e:
+        return "❌ " + explain_error(e)
+
+
 async def post_to_channel(ctx, text, photo_id=None, doc_id=None, kb=None):
-    """ইনভয়েস চ্যানেলে পাঠায়। চ্যানেল না থাকলে বা ব্যর্থ হলে অ্যাডমিনের ইনবক্সে পাঠায়।"""
-    for target in ([PAY_CHANNEL] if PAY_CHANNEL else []) + [ADMIN_ID]:
-        try:
-            if photo_id:
-                return await ctx.bot.send_photo(target, photo_id, caption=text, parse_mode="HTML", reply_markup=kb)
-            if doc_id:
-                return await ctx.bot.send_document(target, doc_id, caption=text, parse_mode="HTML", reply_markup=kb)
-            return await ctx.bot.send_message(target, text, parse_mode="HTML", reply_markup=kb,
-                                              disable_web_page_preview=True)
-        except Exception as e:
-            if target == ADMIN_ID:
-                raise
-            await notify(ctx, ADMIN_ID, "⚠️ চ্যানেলে পাঠানো যায়নি",
-                         f"PAY_CHANNEL_ID ঠিক আছে কিনা এবং বট চ্যানেলের অ্যাডমিন কিনা দেখুন।", h(str(e)[:150]),
-                         "ইনভয়েস আপাতত আপনার ইনবক্সে পাঠানো হলো।")
-    return None
+    """ইনভয়েস শুধু ইনভয়েস চ্যানেলে যায়। চ্যানেল সেট না থাকলেই কেবল অ্যাডমিনের ইনবক্সে যায়।
+    সফল হলে True, ব্যর্থ হলে অ্যাডমিনকে কারণ জানিয়ে False।"""
+    target = PAY_CHANNEL or ADMIN_ID
+    try:
+        if photo_id:
+            await ctx.bot.send_photo(target, photo_id, caption=text, parse_mode="HTML", reply_markup=kb)
+        elif doc_id:
+            await ctx.bot.send_document(target, doc_id, caption=text, parse_mode="HTML", reply_markup=kb)
+        else:
+            await ctx.bot.send_message(target, text, parse_mode="HTML", reply_markup=kb,
+                                       disable_web_page_preview=True)
+        if not PAY_CHANNEL:
+            await notify(ctx, ADMIN_ID, "ℹ️ ইনভয়েস চ্যানেল সেট নেই",
+                         "ইনভয়েস আপনার ইনবক্সে এসেছে।", "চ্যানেলে পাঠাতে Secrets-এ PAY_CHANNEL_ID দিন।")
+        return True
+    except Exception as e:
+        if PAY_CHANNEL:
+            await notify(ctx, ADMIN_ID, "⚠️ ইনভয়েস চ্যানেলে যায়নি",
+                         f"চ্যানেল ID: {code(PAY_CHANNEL)}", h(explain_error(e)),
+                         "এই ইনভয়েস কোথাও জমা হয়নি, ইউজারকে আপনার কাছে মেসেজ দিতে বলা হয়েছে।")
+            return False
+        raise
 
 
 async def send_proof(update: Update, ctx: ContextTypes.DEFAULT_TYPE, info):
@@ -992,9 +1027,9 @@ async def send_proof(update: Update, ctx: ContextTypes.DEFAULT_TYPE, info):
     u = update.effective_user
     days, method = info["days"], info["method"]
     name, usd, _ = PLANS[days]
-    inv = "INV-" + secrets.token_hex(3).upper()
+    inv = f"INV{u.id}_{secrets.randbelow(90000) + 10000}"
     handle = f"@{u.username}" if u.username else "—"
-    lines = [f"👤 {h(u.full_name)}", f"🆔 {code(u.id)}  {h(handle)}",
+    lines = [f"🤖 Bot: {h(BOT_NAME)}", f"👤 {h(u.full_name)}", f"🆔 {code(u.id)}  {h(handle)}",
              f"📦 {h(name)} — ${usd} (৳{bdt(days)})", f"💳 {h(METHODS[method][0])}"]
     photo_id = doc_id = None
     if m.photo:
@@ -1008,9 +1043,14 @@ async def send_proof(update: Update, ctx: ContextTypes.DEFAULT_TYPE, info):
     lines += ["", f"🕒 {h(now().strftime('%d %b %Y %H:%M'))} UTC", "⏳ <b>PENDING</b>"]
     kb = IKM([[IKB("✅ Approve", callback_data=f"ap:{u.id}:{days}:{inv}"),
                IKB("❌ Reject", callback_data=f"rj:{u.id}:{inv}")]])
-    await post_to_channel(ctx, box(f"🧾 INVOICE {inv}", *lines), photo_id, doc_id, kb)
-    await say(m, "🧾 ইনভয়েস তৈরি হয়েছে", f"ইনভয়েস নম্বর: {code(inv)}", "অ্যাডমিনের কাছে পাঠানো হয়েছে।",
-              "অনুমোদন হলেই প্রিমিয়াম চালু হবে, আমি জানিয়ে দেব।", "", f"দেরি হলে অ্যাডমিনকে মেসেজ দিন: {h(ADMIN_USERNAME)}")
+    ok = await post_to_channel(ctx, box(f"🧾 INVOICE {inv}", *lines), photo_id, doc_id, kb)
+    if ok:
+        await say(m, "🧾 ইনভয়েস তৈরি হয়েছে", f"ইনভয়েস নম্বর: {code(inv)}", "অ্যাডমিনের কাছে পাঠানো হয়েছে।",
+                  "অনুমোদন হলেই প্রিমিয়াম চালু হবে, আমি জানিয়ে দেব।", "",
+                  f"দেরি হলে অ্যাডমিনকে মেসেজ দিন: {h(ADMIN_USERNAME)}")
+    else:
+        await say(m, "⚠️ ইনভয়েস জমা হয়নি", "কারিগরি সমস্যায় ইনভয়েস জমা দেওয়া যায়নি।",
+                  f"অনুগ্রহ করে পেমেন্টের স্ক্রিনশটসহ অ্যাডমিনকে মেসেজ দিন: {h(ADMIN_USERNAME)}")
 
 
 async def proof_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1094,6 +1134,7 @@ ABOUT_LINES = [
     "/users — সব ইউজার ও মেয়াদ",
     "/grant ID দিন — হাতে প্রিমিয়াম (যেমন /grant 123456 15)",
     "/revoke ID — প্রিমিয়াম বাতিল",
+    "/testchannel — ইনভয়েস চ্যানেল ঠিক আছে কিনা পরীক্ষা",
     "/stop — বট বন্ধ",
     "",
     "<b>👤 সবার জন্য (বাটনেও আছে):</b>",
@@ -1208,6 +1249,19 @@ async def revoke_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 @admin_only
+async def testchannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    st = await channel_status(ctx.bot)
+    if st.startswith("✅"):
+        try:
+            await ctx.bot.send_message(PAY_CHANNEL, box("🧪 TEST", f"🤖 {h(BOT_NAME)}", "চ্যানেল কানেকশন ঠিক আছে ✅"),
+                                       parse_mode="HTML")
+        except Exception as e:
+            st = "❌ " + explain_error(e)
+    await say(update.effective_message, "💳 ইনভয়েস চ্যানেল", h(st), "",
+              f"চ্যানেল ID: {code(PAY_CHANNEL) if PAY_CHANNEL else 'সেট নেই'}")
+
+
+@admin_only
 async def stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await say(update.effective_message, "🛑 বট বন্ধ", "আবার চালাতে GitHub Actions থেকে Run করুন।")
     os._exit(0)
@@ -1233,8 +1287,15 @@ async def on_start(app):
         ])
     except Exception:
         pass
+    global BOT_NAME
+    try:
+        BOT_NAME = (await app.bot.get_me()).first_name or BOT_NAME
+    except Exception:
+        pass
+    st = await channel_status(app.bot)
     await app.bot.send_message(
-        ADMIN_ID, box("✅ বট চালু", f"প্রায় {RUN_MINUTES} মিনিট চলবে।", "সব কমান্ড দেখতে /about"),
+        ADMIN_ID, box("✅ বট চালু", f"প্রায় {RUN_MINUTES} মিনিট চলবে।", "",
+                      f"💳 ইনভয়েস চ্যানেল: {h(st)}", "", "সব কমান্ড দেখতে /about"),
         parse_mode="HTML")
 
 
@@ -1250,7 +1311,8 @@ def main():
 
     # অ্যাডমিন
     for name, fn in (("about", about), ("adduser", adduser), ("removeuser", removeuser),
-                     ("users", users_cmd), ("grant", grant_cmd), ("revoke", revoke_cmd), ("stop", stop)):
+                     ("users", users_cmd), ("grant", grant_cmd), ("revoke", revoke_cmd), ("stop", stop),
+                     ("testchannel", testchannel)):
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(approve_cb, pattern=r"^ap:"))
     app.add_handler(CallbackQueryHandler(reject_cb, pattern=r"^rj:"))
