@@ -2,8 +2,8 @@ import os, re, json, html, time, secrets, subprocess, asyncio, threading, urllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from telegram import (
-    Update, InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM, LabeledPrice,
-    ReplyKeyboardMarkup, BotCommand, BotCommandScopeChat,
+    Update, InlineKeyboardButton as _IKB, InlineKeyboardMarkup as IKM, LabeledPrice,
+    ReplyKeyboardMarkup, KeyboardButton as _KB, BotCommand, BotCommandScopeChat,
 )
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler,
@@ -139,6 +139,53 @@ GO_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 </head><body><a href="{dest}">Continue</a></body></html>"""
 
 
+# ================= রঙিন বাটন ও ইফেক্ট (শুধু চেহারা, কাজ বদলায় না) =================
+UI_COLORS = (os.environ.get("UI_COLORS") or "1") != "0"        # 0 দিলে রঙ ও ইফেক্ট বন্ধ
+EFFECT_PARTY = "5046509860389126442"                            # 🎉 কনফেটি ইফেক্ট (প্রাইভেট চ্যাটে)
+
+_NEUTRAL = ("Cancel", "Back", "Close", "Prev", "Next", "Panel", "Help", "Skip", "Show All", "Title Bank", "My Links")
+_SUCCESS = ("Unblock", "Restore", "Approve", "Done", "Send to All", "Add", "Trial", "Pay with")
+_DANGER = ("Reject", "Block", "Delete", "Clear", "Stop", "Remove", "Suspend")
+_PRIMARY = ("New Link", "Premium", "Open Link", "Bulk", "Save Link", "Days", "Month", "bKash", "Nagad",
+            "Binance", "Random", "Prices", "Users", "Stats", "Broadcast", "Invoice", "Find")
+_NO_STYLE_CB = ("pick:", "bk:pick:", "a:u:")                    # নাম-ওয়ালা বাটনে রঙ নয়
+
+
+def _style(text, cb):
+    if cb and cb.startswith(_NO_STYLE_CB):
+        return None
+    if any(k in text for k in _NEUTRAL):
+        return None
+    if any(k in text for k in _SUCCESS):
+        return "success"
+    if any(k in text for k in _DANGER):
+        return "danger"
+    if any(k in text for k in _PRIMARY):
+        return "primary"
+    return None
+
+
+def IKB(text, *a, **k):
+    """ইনলাইন বাটন: লেখা দেখে নিজে রঙ বসায় (সবুজ = ভালো কাজ, লাল = মোছা/বন্ধ, নীল = মূল কাজ)।"""
+    st = _style(text, k.get("callback_data")) if UI_COLORS else None
+    if st:
+        try:
+            return _IKB(text, *a, api_kwargs={"style": st}, **k)
+        except Exception:
+            pass
+    return _IKB(text, *a, **k)
+
+
+def KB(text, style=None):
+    """নিচের কীবোর্ডের বাটন।"""
+    if UI_COLORS and style:
+        try:
+            return _KB(text, api_kwargs={"style": style})
+        except Exception:
+            pass
+    return text
+
+
 # ================= মেসেজ ডিজাইন (বক্স) =================
 LINE = "━" * 16
 
@@ -157,12 +204,24 @@ def box(title, *lines):
     return f"┏{LINE}┓\n┃ <b>{h(title)}</b>\n┣{LINE}┫\n{body}\n┗{LINE}┛"
 
 
-async def say(msg, title, *lines, kb=None):
-    return await msg.reply_text(box(title, *lines), parse_mode="HTML", reply_markup=kb,
-                                disable_web_page_preview=True)
+async def say(msg, title, *lines, kb=None, effect=False):
+    kw = dict(parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+    text = box(title, *lines)
+    if effect and UI_COLORS:                       # 🎉 সফলতার মুহূর্তে কনফেটি (না চললে সাধারণ মেসেজ)
+        try:
+            return await msg.reply_text(text, message_effect_id=EFFECT_PARTY, **kw)
+        except Exception:
+            pass
+    return await msg.reply_text(text, **kw)
 
 
-async def notify(ctx, uid, title, *lines):
+async def notify(ctx, uid, title, *lines, effect=False):
+    if effect and UI_COLORS:
+        try:
+            await ctx.bot.send_message(uid, box(title, *lines), parse_mode="HTML", message_effect_id=EFFECT_PARTY)
+            return
+        except Exception:
+            pass
     try:
         await ctx.bot.send_message(uid, box(title, *lines), parse_mode="HTML")
     except Exception:
@@ -171,7 +230,7 @@ async def notify(ctx, uid, title, *lines):
 
 class Progress:
     """লোডিং বার: একটা মেসেজ বারবার এডিট হয়ে ধাপ দেখায়, শেষে ফলাফলে বদলে যায়।"""
-    BAR = ["▱▱▱▱▱", "▰▱▱▱▱", "▰▰▱▱▱", "▰▰▰▱▱", "▰▰▰▰▱", "▰▰▰▰▰"]
+    BAR = ["⬜⬜⬜⬜⬜", "🟩⬜⬜⬜⬜", "🟩🟩⬜⬜⬜", "🟩🟩🟩⬜⬜", "🟩🟩🟩🟩⬜", "🟩🟩🟩🟩🟩"]
 
     def __init__(self, msg, title):
         self.msg, self.title, self.m = msg, title, None
@@ -188,7 +247,7 @@ class Progress:
     async def update_pct(self, pct, text):
         k = max(0, min(10, pct // 10))
         try:
-            await self.m.edit_text(box(self.title, "▰" * k + "▱" * (10 - k) + f" {pct}%", text), parse_mode="HTML")
+            await self.m.edit_text(box(self.title, "🟩" * k + "⬜" * (10 - k) + f" {pct}%", text), parse_mode="HTML")
         except Exception:
             pass
 
@@ -646,7 +705,8 @@ MENU_FILTER = filters.Regex("^(?:" + "|".join(re.escape(b) for b in ALL_LABELS) 
 def main_kb(uid):
     r = remaining(uid)
     new = B_NEW if (r is None or r > 0) else B_NEW_L
-    return ReplyKeyboardMarkup([[new], [B_PLAN, B_SUP if hide_premium(uid) else B_PREM], [B_MORE]], resize_keyboard=True,
+    return ReplyKeyboardMarkup([[KB(new, "primary")], [KB(B_PLAN), KB(B_SUP) if hide_premium(uid) else KB(B_PREM, "primary")], [KB(B_MORE)]],
+                               resize_keyboard=True,
                                is_persistent=True, input_field_placeholder="Send a photo or tap a button")
 
 
@@ -975,7 +1035,7 @@ async def finish(msg, ctx, link):
     final_kb = IKM([[IKB("🌐 Open Link", url=url), IKB("✨ New Link", callback_data="m:new")]])
     if short_shown:                       # স্মার্ট (শর্ট) লিংক আলাদা বক্সে, ফাইনাল লিংক আলাদা বক্সে
         await prog.finish("✂️ আপনার স্মার্ট লিংক", code(short_shown), "(ট্যাপ করলে কপি হবে)")
-        await say(msg, "✅ ফাইনাল লিংক রেডি", *final_lines, kb=final_kb)
+        await say(msg, "✅ ফাইনাল লিংক রেডি", *final_lines, kb=final_kb, effect=True)
     else:
         await prog.finish("✅ ফাইনাল লিংক রেডি", *final_lines, kb=final_kb)
 
@@ -1354,8 +1414,8 @@ async def bulk_run(msg, ctx, link):
     await prog.finish("✅ BULK সম্পন্ন", *head)
 
     lines = [f"<b>{n}.</b> {code(u)}" for n, u in enumerate(urls, 1)]
-    for part in _chunks(lines):
-        await say(msg, "🔗 ফাইনাল লিংক (ট্যাপ করলেই কপি)", *part)
+    for idx, part in enumerate(_chunks(lines)):
+        await say(msg, "🔗 ফাইনাল লিংক (ট্যাপ করলেই কপি)", *part, effect=(idx == 0))
     try:
         data = "\n".join(f"{n}. {u}" for n, u in enumerate(urls, 1)).encode("utf-8")
         await ctx.bot.send_document(msg.chat_id, document=data, filename="bulk-links.txt",
@@ -1533,7 +1593,8 @@ async def paid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await asyncio.to_thread(git_push, f"premium {uid}")
     except Exception:
         pass
-    await say(update.message, "🎉 পেমেন্ট সফল!", f"প্রিমিয়াম চালু, মেয়াদ {fmt(new)} পর্যন্ত।", "", "এখন ছবি পাঠিয়ে শুরু করুন 🖼️")
+    await say(update.message, "🎉 পেমেন্ট সফল!", f"প্রিমিয়াম চালু, মেয়াদ {fmt(new)} পর্যন্ত।", "", "এখন ছবি পাঠিয়ে শুরু করুন 🖼️",
+              effect=True)
     await update.message.reply_text("⌨️ মেনু আপডেট", reply_markup=main_kb(uid))
     u = update.effective_user
     handle = f"@{u.username}" if u.username else "—"
@@ -1698,7 +1759,7 @@ async def approve_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         pass
     await decide_edit(q, f"✅ <b>APPROVED</b> — মেয়াদ {h(fmt(new))} পর্যন্ত")
     await notify(ctx, uid, "🎉 প্রিমিয়াম চালু!", f"ইনভয়েস: {code(inv)}", f"মেয়াদ {fmt(new)} পর্যন্ত।",
-                 "ছবি পাঠিয়ে শুরু করুন 🖼️")
+                 "ছবি পাঠিয়ে শুরু করুন 🖼️", effect=True)
 
 
 async def reject_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1927,7 +1988,7 @@ async def admin_do(ctx, action, uid, days=None):
         d["users"].append(uid)
         save_users(d)
         res = [f"✅ ইউজার যোগ হয়েছে: {name}", f"🆔 {code(uid)}", "সীমাহীন অ্যাক্সেস চালু।"]
-        await notify(ctx, uid, "✅ অ্যাক্সেস চালু", "আপনাকে সীমাহীন অ্যাক্সেস দেওয়া হয়েছে।", "/start চাপুন।")
+        await notify(ctx, uid, "✅ অ্যাক্সেস চালু", "আপনাকে সীমাহীন অ্যাক্সেস দেওয়া হয়েছে।", "/start চাপুন।", effect=True)
     elif action == "remove":
         if uid not in d["users"]:
             return [f"ℹ️ {name} ({uid}) অ্যাডেড তালিকায় নেই।"]
@@ -1949,11 +2010,11 @@ async def admin_do(ctx, action, uid, days=None):
         new, secs = r
         res = [f"▶️ প্রিমিয়াম ফিরিয়ে দেওয়া হয়েছে: {name}", f"বাকি {days_txt(secs)}, মেয়াদ {h(fmt(new))}"]
         await notify(ctx, uid, "▶️ প্রিমিয়াম ফিরে এসেছে", f"আপনার বাকি {days_txt(secs)} আবার চালু হয়েছে।",
-                     f"মেয়াদ {fmt(new)} পর্যন্ত।")
+                     f"মেয়াদ {fmt(new)} পর্যন্ত।", effect=True)
     elif action == "grant":
         new = grant_premium(uid, days)
         res = [f"💎 প্রিমিয়াম দেওয়া হয়েছে: {name}", f"+{days} দিন, মেয়াদ {h(fmt(new))}"]
-        await notify(ctx, uid, "💎 প্রিমিয়াম চালু", f"{days} দিন যোগ হয়েছে।", f"মেয়াদ {fmt(new)} পর্যন্ত।")
+        await notify(ctx, uid, "💎 প্রিমিয়াম চালু", f"{days} দিন যোগ হয়েছে।", f"মেয়াদ {fmt(new)} পর্যন্ত।", effect=True)
     elif action == "block":
         set_blocked(uid, True)
         res = [f"⛔ ব্লক করা হয়েছে: {name}", f"🆔 {code(uid)}"]
