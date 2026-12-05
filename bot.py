@@ -59,7 +59,8 @@ USERS_FILE = DATA / "users.json"
 USAGE_FILE = DATA / "usage.json"
 INVOICES_FILE = DATA / "invoices.json"
 MEMBERS_FILE = DATA / "members.json"
-for f_, init in ((LINKS_FILE, "{}"), (USAGE_FILE, "{}"), (INVOICES_FILE, '{"done": {}}'), (MEMBERS_FILE, "{}"),
+TITLES_FILE = DATA / "titles.json"
+for f_, init in ((LINKS_FILE, "{}"), (USAGE_FILE, "{}"), (INVOICES_FILE, '{"done": {}}'), (MEMBERS_FILE, "{}"), (TITLES_FILE, "{}"),
                   (USERS_FILE, '{"users": [], "premium": {}, "paused": {}, "plan": {}}')):
     if not f_.exists():
         f_.write_text(init, encoding="utf-8")
@@ -110,7 +111,7 @@ def set_setting(key, value):
 apply_settings()
 
 WAIT_PHOTO, WAIT_TITLE, WAIT_LINK, ADD_TITLE, ADD_URL = range(5)
-BULK_COUNT, BULK_PHOTOS, BULK_TITLE, BULK_LINK = range(5, 9)
+BULK = 5
 BULK_MAX = int(os.environ.get("BULK_MAX") or 30)                 # একবারে সর্বোচ্চ কয়টা
 BULK_TITLES = ["Watch Now", "Tap to Watch", "Watch the Video", "See It Here", "Click to Watch"]
 
@@ -372,6 +373,7 @@ def wipe_user(uid):
     d["paused"].pop(k, None)
     d["plan"].pop(k, None)
     save_users(d)
+    t = _titles_all(); t.pop(k, None); TITLES_FILE.write_text(json.dumps(t, ensure_ascii=False), encoding="utf-8")
 
 
 def hide_premium(uid):
@@ -658,7 +660,7 @@ def more_keyboard(uid):
         [IKB("🆔 My ID", callback_data="m:id"), IKB("💬 Support", callback_data="m:sup")],
     ]
     if bulk_allowed(uid):                      # শুধু ৩০ দিনের প্ল্যান, অ্যাডমিন ও অ্যাডেড ইউজার দেখে
-        rows.insert(0, [IKB("📦 Bulk Links", callback_data="m:bulk")])
+        rows.insert(0, [IKB("📦 Bulk Links", callback_data="m:bulk"), IKB("🗂 Title Bank", callback_data="m:titles")])
     return IKM(rows)
 
 
@@ -755,6 +757,7 @@ async def run_action(action, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop("pid", None)
         ctx.user_data.pop("title", None)
         ctx.user_data.pop("bulk", None)
+        _cancel_bulk_job(ctx, uid)
         note = ("ক্যাপশনে শিরোনাম লিখলে কার্ডে দেখাবে" if is_full(uid)
                 else "💎 নিজের শিরোনাম শুধু প্রিমিয়ামে")
         await say(msg, "✨ নতুন লিংক", "ছবি পাঠান 🖼️", "", note)
@@ -763,6 +766,10 @@ async def run_action(action, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await add_start(update, ctx)
     if action == "bulk":
         return await bulk_start(update, ctx)
+    if action == "titles":
+        if bulk_allowed(uid):
+            await say(msg, *bank_view(uid)[:1], *bank_view(uid)[1], kb=bank_view(uid)[2])
+        return None
     if action == "links":
         await links_cmd(update, ctx)
     elif action == "title":
@@ -905,8 +912,7 @@ async def pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def stale_btn(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
-    await say(q.message, "⌛ বাটন পুরোনো", "এই বাটনটা আর কাজ করছে না।", "নতুন করে ছবি পাঠান 🖼️")
+    await q.answer("⌛ বাটনটা পুরোনো হয়ে গেছে। নতুন করে শুরু করুন।", show_alert=True)
 
 
 # ================= ধাপ ৪: শর্ট করা, জোড়া লাগানো, ফাইনাল লিংক =================
@@ -1066,18 +1072,42 @@ async def delete_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ================= 📦 Bulk Links (৩০ দিনের প্ল্যান, অ্যাডমিন ও অ্যাডেড ইউজার) =================
+BULK_WAIT = int(os.environ.get("BULK_WAIT") or 5)     # শেষ ছবির কত সেকেন্ড পর বট নিজে এগোবে
+
+
+class ChatProxy:
+    """Job-এ মেসেজ অবজেক্ট থাকে না, তাই চ্যাটে পাঠানোর জন্য ছোট প্রক্সি।"""
+    def __init__(self, bot, chat_id):
+        self.bot, self.chat_id = bot, chat_id
+
+    async def reply_text(self, text, **k):
+        return await self.bot.send_message(self.chat_id, text, **k)
+
+
 def bulk_allowed(uid):
     d = load_users()
     return (uid == ADMIN_ID or uid in d["users"]
             or (is_premium(uid) and int(d["plan"].get(str(uid), 0)) >= 30))
 
 
-def _count_buttons():
-    nums = sorted({n for n in (10, 20, BULK_MAX) if 1 <= n <= BULK_MAX})
-    return [IKB(str(n), callback_data=f"bk:n:{n}") for n in nums]
+def _cancel_bulk_job(ctx, uid):
+    try:
+        for j in ctx.job_queue.get_jobs_by_name(f"bulk:{uid}"):
+            j.schedule_removal()
+    except Exception:
+        pass
 
 
-BULK_CANCEL_KB = IKM([[IKB("❌ Cancel", callback_data="bk:x")]])
+async def _clear_kb(msg):
+    try:
+        await msg.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+
+PHOTOS_KB = IKM([[IKB("✅ Done", callback_data="bk:done"), IKB("❌ Cancel", callback_data="bk:x")]])
+CANCEL_KB = IKM([[IKB("❌ Cancel", callback_data="bk:x")]])
+STEP_DONE = "এই ধাপ শেষ হয়ে গেছে।"
 
 
 async def bulk_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1085,155 +1115,158 @@ async def bulk_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not bulk_allowed(uid):
         return ConversationHandler.END           # যোগ্য না হলে কিছুই দেখায় না
     ctx.user_data["uid"] = uid
-    ctx.user_data["bulk"] = {"files": [], "n": 0, "mode": "default", "title": None}
-    await say(update.effective_message, "📦 BULK LINKS",
-              f"একবারে সর্বোচ্চ {BULK_MAX}টা ছবির {BULK_MAX}টা লিংক বানানো যায়।", "",
-              "<b>কতগুলো লিংক লাগবে?</b>", "সংখ্যা লিখে পাঠান অথবা বাটন চাপুন 👇",
-              kb=IKM([_count_buttons(), [IKB("❌ Cancel", callback_data="bk:x")]]))
-    return BULK_COUNT
-
-
-def _photos_lines(b):
-    return [f"<b>{b['n']}টা ছবি পাঠান</b> 🖼️", "একসাথে (অ্যালবাম) বা একটা একটা করে পাঠাতে পারেন।", "",
-            f"📥 এ পর্যন্ত: <b>{len(b['files'])}/{b['n']}</b>", "",
-            "শেষ হলে ✅ Done চাপুন (নির্ধারিত সংখ্যার আগেই চাপা যায়)।"]
-
-
-PHOTOS_KB = IKM([[IKB("✅ Done", callback_data="bk:done"), IKB("❌ Cancel", callback_data="bk:x")]])
-
-
-async def bulk_set_n(msg, ctx, n):
-    b = ctx.user_data.get("bulk")
-    if not b:
-        return ConversationHandler.END
-    b["n"], b["files"], b["warned"] = n, [], False
-    b["prompt"] = await say(msg, "📦 ছবি পাঠান", *_photos_lines(b), kb=PHOTOS_KB)
-    return BULK_PHOTOS
-
-
-async def bulk_n_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    return await bulk_set_n(q.message, ctx, int(q.data.split(":")[2]))
-
-
-async def bulk_count_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    m = update.message
-    try:
-        n = int((m.text or "").strip())
-        assert 1 <= n <= BULK_MAX
-    except Exception:
-        await say(m, "⚠️ ভুল সংখ্যা", f"১ থেকে {BULK_MAX}-এর মধ্যে একটা সংখ্যা লিখুন।")
-        return BULK_COUNT
-    return await bulk_set_n(m, ctx, n)
+    _cancel_bulk_job(ctx, uid)
+    b = {"step": "photos", "files": [], "mode": "default", "title": None, "msg": None,
+         "acked": False, "late": False}
+    ctx.user_data["bulk"] = b
+    b["msg"] = await say(update.effective_message, "📦 BULK LINKS",
+                         f"<b>ছবি পাঠান — যতগুলো ইচ্ছা</b> (সর্বোচ্চ {BULK_MAX}টা) 🖼️", "",
+                         "গ্যালারি থেকে একসাথে সিলেক্ট করে পাঠান।",
+                         f"শেষ ছবির {BULK_WAIT} সেকেন্ড পরে বট নিজে বুঝে এগিয়ে যাবে,",
+                         "অথবা ✅ Done চাপুন।", kb=PHOTOS_KB)
+    return BULK
 
 
 async def bulk_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
+    uid = update.effective_user.id
     b = ctx.user_data.get("bulk")
-    if not b or not b.get("n"):
+    if not b:
         return ConversationHandler.END
+    if b["step"] != "photos":
+        if not b["late"]:
+            b["late"] = True
+            await say(m, "ℹ️ ছবি নেওয়া শেষ", "এই ব্যাচের ছবি নেওয়া শেষ হয়ে গেছে।", "নতুন ব্যাচের জন্য আবার 📦 Bulk Links চাপুন।")
+        return BULK
     if m.photo:
         fid = m.photo[-1].file_id
     elif m.document and (m.document.mime_type or "").startswith("image/"):
         fid = m.document.file_id
     else:
-        return BULK_PHOTOS
-    if len(b["files"]) >= b["n"]:
-        if not b.get("warned"):
-            b["warned"] = True
-            await say(m, "⚠️ সংখ্যা পূর্ণ", f"আপনি {b['n']}টা ছবি দিয়ে ফেলেছেন।")
-        return BULK_PHOTOS
+        return BULK
     b["files"].append(fid)
-    if len(b["files"]) >= b["n"]:
-        return await bulk_to_title(m, ctx)
-    if len(b["files"]) % 5 == 0 and b.get("prompt"):          # মাঝে মাঝে গণনা আপডেট
-        try:
-            await b["prompt"].edit_text(box("📦 ছবি পাঠান", *_photos_lines(b)), parse_mode="HTML", reply_markup=PHOTOS_KB)
-        except Exception:
-            pass
-    return BULK_PHOTOS
+    if len(b["files"]) >= BULK_MAX:                        # সর্বোচ্চ পূর্ণ, সাথে সাথে এগোয়
+        _cancel_bulk_job(ctx, uid)
+        return await bulk_to_title(m, ctx.user_data, uid)
+    if not b["acked"]:
+        b["acked"] = True
+        await say(m, "📥 ছবি নেওয়া হচ্ছে", "আরও থাকলে পাঠান,", f"{BULK_WAIT} সেকেন্ড কিছু না এলে নিজে এগিয়ে যাব।")
+    _cancel_bulk_job(ctx, uid)                              # প্রতি ছবিতে অপেক্ষার ঘড়ি নতুন করে শুরু
+    ctx.job_queue.run_once(bulk_auto, BULK_WAIT, chat_id=m.chat_id, user_id=uid, name=f"bulk:{uid}")
+    return BULK
 
 
-async def bulk_done_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    b = ctx.user_data.get("bulk")
-    if not b or not b["files"]:
-        await q.answer("কমপক্ষে ১টা ছবি দিন।", show_alert=True)
-        return BULK_PHOTOS
-    await q.answer()
-    b["n"] = len(b["files"])
-    return await bulk_to_title(q.message, ctx)
+async def bulk_auto(ctx: ContextTypes.DEFAULT_TYPE):
+    """ছবি আসা থেমে গেলে নিজে থেকে পরের ধাপে যায়।"""
+    uid = ctx.job.user_id
+    ud = ctx.application.user_data[uid]
+    b = ud.get("bulk")
+    if not b or b["step"] != "photos" or not b["files"]:
+        return
+    await bulk_to_title(ChatProxy(ctx.bot, ctx.job.chat_id), ud, uid)
 
 
-async def bulk_to_title(msg, ctx):
-    b = ctx.user_data["bulk"]
-    await say(msg, "✏️ শিরোনাম", f"✅ {len(b['files'])}টা ছবি নেওয়া হয়েছে।", "",
-              "<b>সব কার্ডে যে শিরোনাম দেখাবে সেটা লিখে পাঠান,</b>", "অথবা বাটন বেছে নিন 👇",
-              kb=IKM([[IKB("⏭ Skip (Watch Now)", callback_data="bk:t:skip"),
-                       IKB("🔀 Random Title", callback_data="bk:t:rand")],
-                      [IKB("❌ Cancel", callback_data="bk:x")]]))
-    return BULK_TITLE
+async def bulk_to_title(msg, ud, uid):
+    b = ud["bulk"]
+    b["step"] = "title"
+    if b.get("msg"):
+        await _clear_kb(b["msg"])
+    bank = len(load_titles(uid))
+    b["msg"] = await say(msg, "✏️ শিরোনাম", f"✅ <b>{len(b['files'])}টা ছবি</b> পাওয়া গেছে।", "",
+                         "<b>সব কার্ডে যে শিরোনাম দেখাবে সেটা লিখে পাঠান,</b>", "অথবা বাটন বেছে নিন 👇", "",
+                         f"🗂 Title Bank: {bank}টা শিরোনাম জমা আছে",
+                         kb=IKM([[IKB("⏭ Skip (Watch Now)", callback_data="bk:t:skip"),
+                                  IKB("🔀 Random Title", callback_data="bk:t:rand")],
+                                 [IKB("🗂 Title Bank", callback_data="m:titles"),
+                                  IKB("❌ Cancel", callback_data="bk:x")]]))
+    return BULK
 
 
-async def bulk_ask_link(msg, ctx):
-    uid = ctx.user_data.get("uid", 0)
+async def bulk_ask_link(msg, ud, uid):
+    b = ud["bulk"]
+    b["step"] = "link"
+    if b.get("msg"):
+        await _clear_kb(b["msg"])
     links = load_links(uid)
     if links:
         kb = IKM([[IKB(f"🔗 {l['title'][:40]}", callback_data=f"bk:pick:{i}")] for i, l in enumerate(links)]
                  + [[IKB("❌ Cancel", callback_data="bk:x")]])
-        await say(msg, "🔗 স্মার্ট লিংক", "<b>আপনার স্মার্ট লিংকটি দিন</b>",
-                  "অথবা সেভ করা থাকলে নিচ থেকে নির্বাচন করুন 👇", kb=kb)
+        b["msg"] = await say(msg, "🔗 স্মার্ট লিংক", "<b>আপনার স্মার্ট লিংকটি দিন</b>",
+                             "অথবা সেভ করা থাকলে নিচ থেকে নির্বাচন করুন 👇", kb=kb)
     else:
-        await say(msg, "🔗 স্মার্ট লিংক", "<b>আপনার স্মার্ট লিংকটি দিন</b>", "",
-                  "এই একটা লিংকই সব ছবির সাথে জোড়া লাগবে।", kb=BULK_CANCEL_KB)
-    return BULK_LINK
+        b["msg"] = await say(msg, "🔗 স্মার্ট লিংক", "<b>আপনার স্মার্ট লিংকটি দিন</b>", "",
+                             "এই একটা লিংকই সব ছবির সাথে জোড়া লাগবে।", kb=CANCEL_KB)
+    return BULK
 
 
-async def bulk_title_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def bulk_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    uid = q.from_user.id
+    b = ctx.user_data.get("bulk")
+    p = q.data.split(":")
+    if not b:
+        await q.answer("⌛ বাটনটা পুরোনো। 📦 Bulk Links থেকে আবার শুরু করুন।", show_alert=True)
+        return WAIT_PHOTO
+    act = p[1]
+    if act == "x":
+        await q.answer()
+        _cancel_bulk_job(ctx, uid)
+        ctx.user_data.pop("bulk", None)
+        await _clear_kb(q.message)
+        await say(q.message, "❎ বাতিল", "Bulk বাতিল করা হয়েছে।")
+        return WAIT_PHOTO
+    if act == "done":
+        if b["step"] != "photos":
+            await q.answer(STEP_DONE)
+            return BULK
+        if not b["files"]:
+            await q.answer("কমপক্ষে ১টা ছবি দিন।", show_alert=True)
+            return BULK
+        await q.answer()
+        _cancel_bulk_job(ctx, uid)
+        return await bulk_to_title(q.message, ctx.user_data, uid)
+    if act == "t":
+        if b["step"] != "title":
+            await q.answer(STEP_DONE)
+            return BULK
+        await q.answer()
+        b["mode"] = "rand" if p[2] == "rand" else "default"
+        return await bulk_ask_link(q.message, ctx.user_data, uid)
+    if act == "pick":
+        if b["step"] != "link":
+            await q.answer(STEP_DONE)
+            return BULK
+        links = load_links(uid)
+        i = int(p[2])
+        if i >= len(links):
+            await q.answer("লিংকটা পাওয়া যায়নি।", show_alert=True)
+            return BULK
+        await q.answer("⏳ Working...")
+        await _clear_kb(q.message)
+        return await bulk_run(q.message, ctx, links[i]["url"])
     await q.answer()
-    b = ctx.user_data.get("bulk")
-    if not b:
-        return ConversationHandler.END
-    b["mode"] = "rand" if q.data.endswith("rand") else "default"
-    return await bulk_ask_link(q.message, ctx)
+    return BULK
 
 
-async def bulk_title_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    b = ctx.user_data.get("bulk")
-    if not b:
-        return ConversationHandler.END
-    b["mode"], b["title"] = "custom", (update.message.text or "").strip()[:300]
-    return await bulk_ask_link(update.message, ctx)
-
-
-async def bulk_pick_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer("⏳ Working...")
-    links = load_links(q.from_user.id)
-    i = int(q.data.split(":")[2])
-    if i >= len(links):
-        await say(q.message, "⚠️ পাওয়া যায়নি", "লিংকটা পাওয়া যায়নি।")
-        return BULK_LINK
-    return await bulk_run(q.message, ctx, links[i]["url"])
-
-
-async def bulk_link_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def bulk_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
-    link = (m.text or "").strip()
-    if not link.startswith(("http://", "https://")):
-        await say(m, "⚠️ ভুল লিংক", "লিংক https:// দিয়ে শুরু হতে হবে।", "আবার পাঠান বা বাটন চাপুন।")
-        return BULK_LINK
-    return await bulk_run(m, ctx, link)
-
-
-async def bulk_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    ctx.user_data.pop("bulk", None)
-    await say(q.message, "❎ বাতিল", "Bulk বাতিল করা হয়েছে।")
-    return WAIT_PHOTO
+    uid = update.effective_user.id
+    b = ctx.user_data.get("bulk")
+    if not b:
+        return ConversationHandler.END
+    t = (m.text or "").strip()
+    if b["step"] == "title":
+        b["mode"], b["title"] = "custom", t[:300]
+        return await bulk_ask_link(m, ctx.user_data, uid)
+    if b["step"] == "link":
+        if not t.startswith(("http://", "https://")):
+            await say(m, "⚠️ ভুল লিংক", "লিংক https:// দিয়ে শুরু হতে হবে।", "আবার পাঠান বা বাটন চাপুন।")
+            return BULK
+        await _clear_kb(b["msg"]) if b.get("msg") else None
+        return await bulk_run(m, ctx, t)
+    if b["step"] == "photos":
+        await say(m, "🖼️ ছবি পাঠান", "এখন ছবি পাঠানোর ধাপ। শেষ হলে ✅ Done চাপুন।")
+    return BULK
 
 
 def _chunks(lines, limit=3000):
@@ -1255,6 +1288,8 @@ async def bulk_run(msg, ctx, link):
     if not files:
         await say(msg, "⚠️ ছবি নেই", "আগে ছবি দিন, 📦 Bulk Links থেকে আবার শুরু করুন।")
         return WAIT_PHOTO
+    b["step"] = "run"
+    uid = ctx.user_data.get("uid", 0)
     total = len(files)
     await chat_action(ctx, msg, "upload_photo")
     prog = Progress(msg, f"📦 {total}টা লিংক বানানো হচ্ছে")
@@ -1270,6 +1305,9 @@ async def bulk_run(msg, ctx, link):
             shared = short
         link = short
 
+    pool = load_titles(uid) if b["mode"] == "rand" else []
+    if b["mode"] == "rand" and not pool:
+        pool = BULK_TITLES
     urls, failed = [], 0
     dest, dest_js = html.escape(link, quote=True), json.dumps(link).replace("<", "\\u003c")
     for i, fid in enumerate(files, 1):
@@ -1277,15 +1315,18 @@ async def bulk_run(msg, ctx, link):
             pid = secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")
             f = await ctx.bot.get_file(fid)
             await f.download_to_drive(DOCS / "img" / f"{pid}.jpg")
+            desc_meta = ""
             if b["mode"] == "custom" and b["title"]:
                 parts = b["title"].splitlines()
                 title = html.escape(parts[0])
                 dsc = html.escape(" ".join(parts[1:]))
-                desc_meta = (f'<meta property="og:description" content="{dsc}">\n'
-                             f'<meta name="twitter:description" content="{dsc}">') if dsc else ""
+                if dsc:
+                    desc_meta = (f'<meta property="og:description" content="{dsc}">\n'
+                                 f'<meta name="twitter:description" content="{dsc}">')
+            elif b["mode"] == "rand":
+                title = html.escape(secrets.choice(pool))
             else:
-                title = html.escape(secrets.choice(BULK_TITLES) if b["mode"] == "rand" else "Watch Now")
-                desc_meta = ""
+                title = "Watch Now"
             url = f"{BASE}/p/{pid}.html"
             page = PAGE.format(title=title, desc_meta=desc_meta, page_url=url, image=f"{BASE}/img/{pid}.jpg",
                                dest=dest, dest_js=dest_js)
@@ -1300,6 +1341,7 @@ async def bulk_run(msg, ctx, link):
     try:
         await asyncio.to_thread(git_push, f"bulk {len(urls)}")
     except Exception as e:
+        b["step"] = "link"
         await prog.finish("⚠️ আপলোড হয়নি", h(str(e)[:200]), "আবার চেষ্টা করুন।")
         return WAIT_PHOTO
     ctx.user_data.pop("bulk", None)
@@ -1323,8 +1365,128 @@ async def bulk_run(msg, ctx, link):
     if urls:
         live = await asyncio.to_thread(wait_live, urls[-1])
         await msg.reply_text("🟢 লিংকগুলো লাইভ হয়েছে!" if live else "⏳ লিংক লাইভ হতে আরেকটু সময় লাগছে।",
-                             reply_markup=main_kb(ctx.user_data.get("uid", 0)))
+                             reply_markup=main_kb(uid))
     return WAIT_PHOTO
+
+
+# ================= 🗂 Title Bank (নিজের শিরোনামের তালিকা, Bulk-এর Random Title এখান থেকে নেয়) =================
+TITLE_MAX, TITLE_LEN = 300, 80
+
+
+def _titles_all():
+    try:
+        return json.loads(TITLES_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def load_titles(uid):
+    return list(_titles_all().get(str(uid), []))
+
+
+def save_titles(uid, items):
+    d = _titles_all()
+    d[str(uid)] = items[:TITLE_MAX]
+    TITLES_FILE.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+def parse_titles(text):
+    seen, out = set(), []
+    for ln in text.replace("\r", "").split("\n"):
+        t = ln.strip()[:TITLE_LEN]
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def bank_view(uid):
+    items = load_titles(uid)
+    lines = [f"মোট: <b>{len(items)}</b>টা শিরোনাম (সর্বোচ্চ {TITLE_MAX})", ""]
+    if items:
+        lines += [f"• {h(t)}" for t in items[:6]]
+        if len(items) > 6:
+            lines.append(f"… আরও {len(items) - 6}টা")
+    else:
+        lines.append("এখনো কিছু জমা নেই।")
+    lines += ["", "Bulk-এ 🔀 Random Title চাপলে এখান থেকে", "এলোমেলোভাবে বসবে, আর লিখতে হবে না।", "",
+              "প্রতি লাইনে একটা শিরোনাম লিখে পাঠান,", "অথবা .txt ফাইল পাঠান।"]
+    kb = IKM([[IKB("➕ Add Titles", callback_data="tb:add"), IKB("📋 Show All", callback_data="tb:show")],
+              [IKB("🗑 Clear All", callback_data="tb:clear"), IKB("✖ Close", callback_data="tb:close")]])
+    return "🗂 TITLE BANK", lines, kb
+
+
+async def tb_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not bulk_allowed(uid):
+        await q.answer()
+        return
+    await q.answer()
+    act = q.data.split(":")[1]
+    if act == "add":
+        ctx.user_data["await_titles"] = True
+        await render(q, "➕ শিরোনাম যোগ", ["প্রতি লাইনে একটা করে শিরোনাম লিখে পাঠান,", "অথবা .txt ফাইল পাঠান।",
+                                         f"(একটা শিরোনাম সর্বোচ্চ {TITLE_LEN} অক্ষর)"],
+                     IKM([[IKB("⬅ Back", callback_data="tb:back")]]))
+    elif act == "show":
+        items = load_titles(uid)
+        lines = [f"{n}. {h(t)}" for n, t in enumerate(items[:60], 1)] or ["এখনো কিছু জমা নেই।"]
+        if len(items) > 60:
+            lines.append(f"… আরও {len(items) - 60}টা")
+        await render(q, "📋 সব শিরোনাম", lines, IKM([[IKB("⬅ Back", callback_data="tb:back")]]))
+    elif act == "clear":
+        await render(q, "⚠️ নিশ্চিত করুন", [f"{len(load_titles(uid))}টা শিরোনামই মুছে ফেলবেন?"],
+                     IKM([[IKB("✅ Yes, Clear", callback_data="tb:clearyes"), IKB("❌ Cancel", callback_data="tb:back")]]))
+    elif act == "clearyes":
+        save_titles(uid, [])
+        try:
+            await asyncio.to_thread(git_push, "titles clear")
+        except Exception:
+            pass
+        await render(q, *bank_view(uid))
+    elif act == "back":
+        ctx.user_data.pop("await_titles", None)
+        await render(q, *bank_view(uid))
+    elif act == "close":
+        ctx.user_data.pop("await_titles", None)
+        try:
+            await q.message.delete()
+        except Exception:
+            await _clear_kb(q.message)
+
+
+async def titles_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Title Bank-এ টেক্সট বা .txt ফাইল থেকে শিরোনাম যোগ করে।"""
+    m = update.message
+    uid = update.effective_user.id
+    text = None
+    if m.document:
+        d = m.document
+        if (d.file_name or "").lower().endswith(".txt") and (d.file_size or 0) <= 300_000:
+            f = await ctx.bot.get_file(d.file_id)
+            text = bytes(await f.download_as_bytearray()).decode("utf-8", "ignore")
+        else:
+            await say(m, "⚠️ ফাইল ঠিক নয়", "শুধু ছোট .txt ফাইল পাঠান (প্রতি লাইনে একটা শিরোনাম)।")
+            raise ApplicationHandlerStop
+    elif m.text:
+        text = m.text
+    else:
+        return
+    ctx.user_data.pop("await_titles", None)
+    cur = load_titles(uid)
+    have = set(cur)
+    merged = (cur + [t for t in parse_titles(text) if t not in have])[:TITLE_MAX]
+    added = len(merged) - len(cur)
+    save_titles(uid, merged)
+    try:
+        await asyncio.to_thread(git_push, "titles")
+    except Exception:
+        pass
+    title, lines, kb = bank_view(uid)
+    await say(m, "✅ Title Bank আপডেট", f"নতুন যোগ হয়েছে: <b>{added}</b>টা", *([] if added else ["(নতুন কিছু ছিল না বা সীমা পূর্ণ)"]),
+              "", *lines, kb=kb)
+    raise ApplicationHandlerStop
 
 
 async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1951,7 +2113,12 @@ async def admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def admin_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """অ্যাডমিন যখন প্যানেলে ID বা ব্রডকাস্টের লেখা পাঠায়।"""
     u = update.effective_user
-    if not u or u.id != ADMIN_ID or not update.message or not update.message.text:
+    if not u or not update.message:
+        return
+    if ctx.user_data.get("await_titles"):
+        await titles_input(update, ctx)
+        return
+    if u.id != ADMIN_ID or not update.message.text:
         return
     flag = ctx.user_data.get("await_admin")
     if not flag:
@@ -2165,7 +2332,7 @@ def main():
     menu = MessageHandler(MENU_FILTER, menu_router)
     cbm = CallbackQueryHandler(cb_menu, pattern=r"^m:")
     app.add_handler(TypeHandler(Update, guard), group=-2)               # ব্লক/নথিভুক্তি আগে
-    app.add_handler(MessageHandler(text, admin_text), group=-1)         # অ্যাডমিনের ID/ব্রডকাস্ট ইনপুট
+    app.add_handler(MessageHandler(text | filters.Document.ALL, admin_text), group=-1)         # অ্যাডমিনের ID/ব্রডকাস্ট ইনপুট
 
     # অ্যাডমিন (সব কাজ /admin প্যানেলের বাটনে; টাইপ করেও চলে)
     for name, fn in (("admin", admin_panel), ("about", admin_panel), ("adduser", cmd_add),
@@ -2181,6 +2348,7 @@ def main():
     # সবার জন্য ও পেমেন্ট
     for name, fn in (("myid", myid), ("status", status), ("premium", premium), ("links", links_cmd)):
         app.add_handler(CommandHandler(name, fn))
+    app.add_handler(CallbackQueryHandler(tb_cb, pattern=r"^tb:"))
     app.add_handler(CallbackQueryHandler(free_cb, pattern=r"^free$"))
     app.add_handler(CallbackQueryHandler(plan_cb, pattern=r"^plan:"))
     app.add_handler(CallbackQueryHandler(star_cb, pattern=r"^star:"))
@@ -2209,18 +2377,8 @@ def main():
                         MessageHandler(photo, got_photo)],
             ADD_TITLE: [menu, cbm, MessageHandler(text, add_title)],
             ADD_URL: [menu, cbm, MessageHandler(text, add_url)],
-            BULK_COUNT: [menu, cbm, CallbackQueryHandler(bulk_n_cb, pattern=r"^bk:n:"),
-                         CallbackQueryHandler(bulk_cancel, pattern=r"^bk:x$"),
-                         MessageHandler(text, bulk_count_text)],
-            BULK_PHOTOS: [menu, cbm, CallbackQueryHandler(bulk_done_cb, pattern=r"^bk:done$"),
-                          CallbackQueryHandler(bulk_cancel, pattern=r"^bk:x$"),
-                          MessageHandler(photo, bulk_photo)],
-            BULK_TITLE: [menu, cbm, CallbackQueryHandler(bulk_title_cb, pattern=r"^bk:t:"),
-                         CallbackQueryHandler(bulk_cancel, pattern=r"^bk:x$"),
-                         MessageHandler(text, bulk_title_text)],
-            BULK_LINK: [menu, cbm, CallbackQueryHandler(bulk_pick_cb, pattern=r"^bk:pick:"),
-                        CallbackQueryHandler(bulk_cancel, pattern=r"^bk:x$"),
-                        MessageHandler(text, bulk_link_text)],
+            BULK: [menu, cbm, CallbackQueryHandler(bulk_cb, pattern=r"^bk:"),
+                   MessageHandler(photo, bulk_photo), MessageHandler(text, bulk_text)],
         },
         fallbacks=[
             CommandHandler("cancel", cancel),
