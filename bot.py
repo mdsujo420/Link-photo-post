@@ -142,13 +142,21 @@ GO_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 # ================= রঙিন বাটন ও ইফেক্ট (শুধু চেহারা, কাজ বদলায় না) =================
 UI_COLORS = (os.environ.get("UI_COLORS") or "1") != "0"        # 0 দিলে রঙ ও ইফেক্ট বন্ধ
 EFFECT_PARTY = "5046509860389126442"                            # 🎉 কনফেটি ইফেক্ট (প্রাইভেট চ্যাটে)
+EFFECT_FIRE = "5104841245755180586"                             # 🔥
+EFFECT_HEART = "5159385139981059251"                            # ❤️
+EFFECT_LIKE = "5107584321108051014"                             # 👍
+UI_ANIM = (os.environ.get("UI_ANIM") or "1") != "0"             # 0 দিলে হাতুড়ি/জোড়া লাগার অ্যানিমেশন বন্ধ
+ANIM_STEP = float(os.environ.get("ANIM_STEP") or 0.9)           # প্রতি ফ্রেম কত সেকেন্ড
+ANIM_MIN = float(os.environ.get("ANIM_MIN") or 2.4)             # অন্তত কত সেকেন্ড অ্যানিমেশন দেখাবে
+KB_VERSION = "ui2"                                              # কীবোর্ডের চেহারা বদলালে এটা বদলান
 
-_NEUTRAL = ("Cancel", "Back", "Close", "Prev", "Next", "Panel", "Help", "Skip", "Show All", "Title Bank", "My Links")
-_SUCCESS = ("Unblock", "Restore", "Approve", "Done", "Send to All", "Add", "Trial", "Pay with")
+_NEUTRAL = ("Cancel", "Back", "Close", "Prev", "Next", "Panel")
+_SUCCESS = ("Unblock", "Restore", "Approve", "Done", "Send to All", "Add", "Trial", "Pay with", "Save Link", "Support")
 _DANGER = ("Reject", "Block", "Delete", "Clear", "Stop", "Remove", "Suspend")
-_PRIMARY = ("New Link", "Premium", "Open Link", "Bulk", "Save Link", "Days", "Month", "bKash", "Nagad",
-            "Binance", "Random", "Prices", "Users", "Stats", "Broadcast", "Invoice", "Find")
-_NO_STYLE_CB = ("pick:", "bk:pick:", "a:u:")                    # নাম-ওয়ালা বাটনে রঙ নয়
+_PRIMARY = ("New Link", "Premium", "Open Link", "Bulk", "Days", "Month", "bKash", "Nagad", "Binance", "Random",
+            "Prices", "Users", "Stats", "Broadcast", "Invoice", "Find", "My Links", "Custom Title", "My ID",
+            "Title Bank", "Help", "Skip", "Show All", "Choose", "Shuffle", "My Plan")
+_NO_STYLE_CB = ("pick:", "bk:pick:", "a:u:", "ti:p:")           # নাম-ওয়ালা বাটনে রঙ নয়
 
 
 def _style(text, cb):
@@ -207,9 +215,9 @@ def box(title, *lines):
 async def say(msg, title, *lines, kb=None, effect=False):
     kw = dict(parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
     text = box(title, *lines)
-    if effect and UI_COLORS:                       # 🎉 সফলতার মুহূর্তে কনফেটি (না চললে সাধারণ মেসেজ)
+    if effect and UI_COLORS:                       # 🎉 ইফেক্ট (না চললে সাধারণ মেসেজ)
         try:
-            return await msg.reply_text(text, message_effect_id=EFFECT_PARTY, **kw)
+            return await msg.reply_text(text, message_effect_id=effect if isinstance(effect, str) else EFFECT_PARTY, **kw)
         except Exception:
             pass
     return await msg.reply_text(text, **kw)
@@ -218,7 +226,8 @@ async def say(msg, title, *lines, kb=None, effect=False):
 async def notify(ctx, uid, title, *lines, effect=False):
     if effect and UI_COLORS:
         try:
-            await ctx.bot.send_message(uid, box(title, *lines), parse_mode="HTML", message_effect_id=EFFECT_PARTY)
+            await ctx.bot.send_message(uid, box(title, *lines), parse_mode="HTML",
+                                       message_effect_id=effect if isinstance(effect, str) else EFFECT_PARTY)
             return
         except Exception:
             pass
@@ -228,30 +237,91 @@ async def notify(ctx, uid, title, *lines, effect=False):
         pass
 
 
-class Progress:
-    """লোডিং বার: একটা মেসেজ বারবার এডিট হয়ে ধাপ দেখায়, শেষে ফলাফলে বদলে যায়।"""
-    BAR = ["⬜⬜⬜⬜⬜", "🟩⬜⬜⬜⬜", "🟩🟩⬜⬜⬜", "🟩🟩🟩⬜⬜", "🟩🟩🟩🟩⬜", "🟩🟩🟩🟩🟩"]
+# ছবি ভাঙা ও লিংক জোড়া লাগার মজার ফ্রেম (ফ্রেম, ক্যাপশন)
+SMASH_FRAMES = [
+    ("🖼️　　　　　🔨", "ছবি রেডি..."),
+    ("🖼️　　　🔨", "হাতুড়ি আসছে..."),
+    ("🖼️　🔨", "মারার জন্য তৈরি..."),
+    ("💥💥💥", "ধপাস! ভাঙছে..."),
+    ("🧩🧩🧩", "টুকরো টুকরো হয়ে গেল..."),
+    ("🧩🧩🔗", "টুকরো থেকে লিংক হচ্ছে..."),
+    ("🔗✨🔗", "লিংক হয়ে গেল!"),
+]
+JOIN_FRAMES = [
+    ("🔗　　　　　🔗", "দুটো লিংক আলাদা..."),
+    ("🔗　　　🔗", "কাছে আসছে..."),
+    ("🔗　🔗", "প্রায় ছুঁয়ে ফেলেছে..."),
+    ("🔥🔗🔗🔥", "ঝালাই হচ্ছে..."),
+    ("⛓️✨", "জোড়া লেগে গেছে!"),
+]
 
-    def __init__(self, msg, title):
+
+class Progress:
+    """লোডিং বার + মজার অ্যানিমেশন: একটা মেসেজই বারবার বদলায়, শেষে ফলাফলে বদলে যায়।"""
+
+    def __init__(self, msg, title, frames=None):
         self.msg, self.title, self.m = msg, title, None
+        self.frames = frames if (frames and UI_ANIM) else None
+        self.i, self.pct, self.text, self.task, self.t0 = 0, 0, "", None, 0.0
+
+    def _lines(self):
+        k = max(0, min(10, self.pct // 10))
+        out = []
+        if self.frames:
+            vis, cap = self.frames[self.i % len(self.frames)]
+            out += [vis, f"<i>{cap}</i>", ""]
+        out += ["🟩" * k + "⬜" * (10 - k) + f" {self.pct}%", self.text]
+        return out
+
+    async def _draw(self):
+        try:
+            await self.m.edit_text(box(self.title, *self._lines()), parse_mode="HTML")
+        except Exception:
+            pass
+
+    async def _loop(self):
+        try:
+            while True:
+                await asyncio.sleep(ANIM_STEP)
+                self.i += 1
+                await self._draw()
+        except asyncio.CancelledError:
+            pass
+
+    def _begin_loop(self):
+        if self.frames and not self.task and self.m:
+            self.task = asyncio.create_task(self._loop())
 
     async def start(self, n, text):
-        self.m = await say(self.msg, self.title, f"{self.BAR[n]} {n * 20}%", text)
+        self.pct, self.text, self.t0 = n * 20, text, time.time()
+        self.m = await say(self.msg, self.title, *self._lines())
+        self._begin_loop()
 
     async def update(self, n, text):
-        try:
-            await self.m.edit_text(box(self.title, f"{self.BAR[n]} {n * 20}%", text), parse_mode="HTML")
-        except Exception:
-            pass
+        await self.update_pct(n * 20, text)
 
     async def update_pct(self, pct, text):
-        k = max(0, min(10, pct // 10))
-        try:
-            await self.m.edit_text(box(self.title, "🟩" * k + "⬜" * (10 - k) + f" {pct}%", text), parse_mode="HTML")
-        except Exception:
-            pass
+        self.pct, self.text = pct, text
+        if not self.frames:                 # অ্যানিমেশন থাকলে লুপই আঁকে
+            await self._draw()
 
-    async def finish(self, title, *lines, kb=None):
+    def set_frames(self, frames):
+        if UI_ANIM:
+            self.frames, self.i = frames, 0
+            self._begin_loop()
+
+    async def finish(self, title, *lines, kb=None, fast=False):
+        if self.frames and not fast:        # অন্তত কিছুক্ষণ অ্যানিমেশন চোখে পড়ুক
+            wait = ANIM_MIN - (time.time() - self.t0)
+            if wait > 0:
+                await asyncio.sleep(wait)
+        if self.task:
+            self.task.cancel()
+            try:
+                await self.task
+            except BaseException:
+                pass
+            self.task = None
         try:
             await self.m.edit_text(box(title, *lines), parse_mode="HTML", reply_markup=kb,
                                    disable_web_page_preview=True)
@@ -406,6 +476,17 @@ def touch_member(user):
         _LAST_SEEN[k] = ts
         save_members(d)
     return new
+
+
+def kb_current(uid):
+    return (load_members().get(str(uid)) or {}).get("kbv") == KB_VERSION
+
+
+def mark_kb(uid):
+    d = load_members()
+    if str(uid) in d:
+        d[str(uid)]["kbv"] = KB_VERSION
+        save_members(d)
 
 
 def is_blocked(uid):
@@ -705,7 +786,8 @@ MENU_FILTER = filters.Regex("^(?:" + "|".join(re.escape(b) for b in ALL_LABELS) 
 def main_kb(uid):
     r = remaining(uid)
     new = B_NEW if (r is None or r > 0) else B_NEW_L
-    return ReplyKeyboardMarkup([[KB(new, "primary")], [KB(B_PLAN), KB(B_SUP) if hide_premium(uid) else KB(B_PREM, "primary")], [KB(B_MORE)]],
+    return ReplyKeyboardMarkup([[KB(new, "primary")], [KB(B_PLAN, "success"), KB(B_SUP, "success") if hide_premium(uid) else KB(B_PREM, "primary")],
+                                [KB(B_MORE, "primary")]],
                                resize_keyboard=True,
                                is_persistent=True, input_field_placeholder="Send a photo or tap a button")
 
@@ -780,7 +862,7 @@ async def premium(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                   "প্রিমিয়াম নেওয়ার দরকার নেই।")
         return
     await say(update.effective_message, "👑 প্রিমিয়াম প্ল্যান", *plans_lines(), "", "প্ল্যান বেছে নিন 👇",
-              kb=plans_menu(uid))
+              kb=plans_menu(uid), effect=EFFECT_HEART)
 
 
 async def myid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -820,7 +902,7 @@ async def run_action(action, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _cancel_bulk_job(ctx, uid)
         note = ("ক্যাপশনে শিরোনাম লিখলে কার্ডে দেখাবে" if is_full(uid)
                 else "💎 নিজের শিরোনাম শুধু প্রিমিয়ামে")
-        await say(msg, "✨ নতুন লিংক", "ছবি পাঠান 🖼️", "", note)
+        await say(msg, "✨ নতুন লিংক", "ছবি পাঠান 🖼️", "", note, effect=EFFECT_FIRE)
         return WAIT_PHOTO
     if action == "save":
         return await add_start(update, ctx)
@@ -862,10 +944,17 @@ async def menu_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return await run_action(action, update, ctx)
 
 
+TOASTS = {"new": "✨ নতুন লিংক...", "save": "📌 স্মার্ট লিংক সেভ...", "links": "🔗 লিংকগুলো আনছি...",
+          "title": "✏️ শিরোনাম...", "plan": "📊 প্ল্যান দেখাচ্ছি...", "prem": "👑 প্রিমিয়াম...",
+          "id": "🆔 আপনার ID...", "sup": "💬 সাপোর্ট...", "more": "☰ আরও অপশন...",
+          "bulk": "📦 Bulk চালু হচ্ছে...", "titles": "🗂 Title Bank খুলছি..."}
+
+
 async def cb_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
-    return await run_action(q.data.split(":", 1)[1], update, ctx)
+    act = q.data.split(":", 1)[1]
+    await q.answer(TOASTS.get(act))
+    return await run_action(act, update, ctx)
 
 
 # ================= ধাপ ১: ছবি -> ছবির লিংক =================
@@ -889,7 +978,7 @@ async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return WAIT_PHOTO
 
     await chat_action(ctx, m, "upload_photo")
-    prog = Progress(m, "⏳ ছবি প্রসেস হচ্ছে")
+    prog = Progress(m, "⏳ ছবি প্রসেস হচ্ছে", frames=SMASH_FRAMES)
     await prog.start(1, "ছবি নামানো হচ্ছে...")
     pid = secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")
     try:
@@ -898,7 +987,7 @@ async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await prog.update(3, "☁️ ছবির লিংক বানানো হচ্ছে...")
         await asyncio.to_thread(git_push, f"image {pid}")
     except Exception as e:
-        await prog.finish("⚠️ ছবি সেভ হয়নি", h(str(e)[:200]), "আবার ছবি পাঠান।")
+        await prog.finish("⚠️ ছবি সেভ হয়নি", h(str(e)[:200]), "আবার ছবি পাঠান।", fast=True)
         return WAIT_PHOTO
 
     ctx.user_data["pid"] = pid
@@ -911,8 +1000,7 @@ async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ctx.user_data["title"] = cap
             await ask_link(m, uid)
             return WAIT_LINK
-        await say(m, "✏️ নিজের শিরোনাম", "কার্ডে যে লেখা দেখাতে চান সেটা পাঠান।",
-                  "না চাইলে Skip চাপুন 👇", kb=IKM([[IKB("⏭ Skip", callback_data="skip")]]))
+        await say(m, "✏️ নিজের শিরোনাম", *title_lines(uid), kb=title_kb(uid))
         return WAIT_TITLE
     if cap:
         await say(m, "💎 শিরোনাম লক", "নিজের শিরোনাম শুধু প্রিমিয়ামে।", "ফ্রিতে কার্ডে \"Watch Now\" বসবে।")
@@ -921,6 +1009,62 @@ async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ================= ধাপ ২: শিরোনাম (প্রিমিয়াম, Skip করা যায়) =================
+def title_lines(uid):
+    lines = ["কার্ডে যে লেখা দেখাতে চান সেটা পাঠান।"]
+    if load_titles(uid):
+        lines += ["অথবা 🔀 Random চাপুন (আপনার Title Bank থেকে এলোমেলো একটা),", "নিজে বাছতে চাইলে 🗂 Choose।"]
+    lines.append("না চাইলে Skip চাপুন 👇")
+    return lines
+
+
+def title_kb(uid):
+    rows = []
+    if load_titles(uid):
+        rows.append([IKB("🔀 Random Title", callback_data="ti:rand"), IKB("🗂 Choose", callback_data="ti:choose")])
+    elif bulk_allowed(uid):
+        rows.append([IKB("🗂 Title Bank", callback_data="m:titles")])
+    rows.append([IKB("⏭ Skip", callback_data="skip")])
+    return IKM(rows)
+
+
+async def _use_title(q, ctx, t):
+    ctx.user_data["title"] = t
+    await q.answer("✅ " + t[:150])
+    await _clear_kb(q.message)
+    await say(q.message, "✅ শিরোনাম বাছা হয়েছে", h(t.splitlines()[0][:100]))
+    await ask_link(q.message, q.from_user.id)
+    return WAIT_LINK
+
+
+async def title_pick_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    p = q.data.split(":")
+    act = p[1]
+    bank = load_titles(uid)
+    if not bank:
+        await q.answer("🗂 Title Bank খালি", show_alert=True)
+        return WAIT_TITLE
+    if act == "rand":
+        return await _use_title(q, ctx, secrets.choice(bank))
+    if act == "p":
+        i = int(p[2])
+        if i >= len(bank):
+            await q.answer("শিরোনামটা পাওয়া যায়নি।", show_alert=True)
+            return WAIT_TITLE
+        return await _use_title(q, ctx, bank[i])
+    await q.answer("🎲 ...")
+    if act in ("choose", "shuffle"):
+        idx = secrets.SystemRandom().sample(range(len(bank)), min(6, len(bank)))
+        rows = [[IKB(bank[i][:45], callback_data=f"ti:p:{i}")] for i in idx]
+        rows.append([IKB("🔀 Shuffle", callback_data="ti:shuffle"), IKB("⬅ Back", callback_data="ti:back")])
+        await render(q, "🗂 শিরোনাম বেছে নিন", ["নিচ থেকে একটায় ট্যাপ করুন 👇", f"(মোট {len(bank)}টা, 🔀 Shuffle দিলে নতুন ৬টা)"],
+                     IKM(rows))
+    else:                                                  # back
+        await render(q, "✏️ নিজের শিরোনাম", title_lines(uid), title_kb(uid))
+    return WAIT_TITLE
+
+
 async def got_title(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     ctx.user_data["title"] = (m.text or "").strip()[:300]
@@ -984,7 +1128,7 @@ async def finish(msg, ctx, link):
     uid = ctx.user_data.get("uid", 0)
 
     await chat_action(ctx, msg, "typing")
-    prog = Progress(msg, "⚙️ ফাইনাল লিংক বানানো হচ্ছে")
+    prog = Progress(msg, "⚙️ ফাইনাল লিংক বানানো হচ্ছে", frames=JOIN_FRAMES)
     await prog.start(0, "শুরু হচ্ছে...")
 
     await prog.update(1, "✂️ লিংক শর্ট করা হচ্ছে...")
@@ -1022,7 +1166,7 @@ async def finish(msg, ctx, link):
     except Exception as e:
         if not is_full(uid):
             add_usage(uid, -1)
-        await prog.finish("⚠️ লিংক বানানো যায়নি", h(str(e)[:200]))
+        await prog.finish("⚠️ লিংক বানানো যায়নি", h(str(e)[:200]), fast=True)
         return WAIT_PHOTO
     await prog.update(4, "প্রায় শেষ...")
 
@@ -1066,7 +1210,7 @@ async def add_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await say(msg, "🔒 সীমা শেষ", f"ট্রায়ালে সর্বোচ্চ {FREE_LINKS}টা লিংক সেভ করা যায়।",
                   "পুরোনোটা মুছুন বা প্রিমিয়াম নিন।", "", *plans_lines(), kb=plans_keyboard())
         return ConversationHandler.END
-    await say(msg, "📌 স্মার্ট লিংক সেভ", "স্মার্ট লিংকের নাম লিখুন", "(যেমন: My Offer) ✏️")
+    await say(msg, "📌 স্মার্ট লিংক সেভ", "স্মার্ট লিংকের নাম লিখুন", "(যেমন: My Offer) ✏️", effect=EFFECT_LIKE)
     return ADD_TITLE
 
 
@@ -1183,7 +1327,7 @@ async def bulk_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                          f"<b>ছবি পাঠান — যতগুলো ইচ্ছা</b> (সর্বোচ্চ {BULK_MAX}টা) 🖼️", "",
                          "গ্যালারি থেকে একসাথে সিলেক্ট করে পাঠান।",
                          f"শেষ ছবির {BULK_WAIT} সেকেন্ড পরে বট নিজে বুঝে এগিয়ে যাবে,",
-                         "অথবা ✅ Done চাপুন।", kb=PHOTOS_KB)
+                         "অথবা ✅ Done চাপুন।", kb=PHOTOS_KB, effect=EFFECT_FIRE)
     return BULK
 
 
@@ -1352,7 +1496,7 @@ async def bulk_run(msg, ctx, link):
     uid = ctx.user_data.get("uid", 0)
     total = len(files)
     await chat_action(ctx, msg, "upload_photo")
-    prog = Progress(msg, f"📦 {total}টা লিংক বানানো হচ্ছে")
+    prog = Progress(msg, f"📦 {total}টা লিংক বানানো হচ্ছে", frames=SMASH_FRAMES)
     await prog.start(0, "শুরু হচ্ছে...")
 
     shared = None
@@ -1397,12 +1541,13 @@ async def bulk_run(msg, ctx, link):
         if i % 3 == 0 or i == total:
             await prog.update_pct(int(i / total * 85), f"🖼️ {i}/{total} ছবি প্রসেস হয়েছে...")
 
+    prog.set_frames(JOIN_FRAMES)
     await prog.update_pct(92, "☁️ আপলোড করা হচ্ছে...")
     try:
         await asyncio.to_thread(git_push, f"bulk {len(urls)}")
     except Exception as e:
         b["step"] = "link"
-        await prog.finish("⚠️ আপলোড হয়নি", h(str(e)[:200]), "আবার চেষ্টা করুন।")
+        await prog.finish("⚠️ আপলোড হয়নি", h(str(e)[:200]), "আবার চেষ্টা করুন।", fast=True)
         return WAIT_PHOTO
     ctx.user_data.pop("bulk", None)
 
@@ -2072,9 +2217,10 @@ async def admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if q.from_user.id != ADMIN_ID:
         await q.answer("⛔ শুধু অ্যাডমিন", show_alert=True)
         return
-    await q.answer()
     p = q.data.split(":")
     cmd = p[1]
+    await q.answer({"users": "👥 ইউজার লোড হচ্ছে...", "stats": "📊 হিসাব করছি...", "prices": "💲 দাম আনছি...",
+                    "chan": "💳 চ্যানেল চেক হচ্ছে...", "bcgo": "📢 পাঠানো শুরু..."}.get(cmd, "⏳"))
     back = IKM([[IKB("⬅ Panel", callback_data="a:home")]])
     if cmd == "home":
         ctx.user_data.pop("await_admin", None)
@@ -2230,6 +2376,24 @@ async def _bg_push(msg):
         pass
 
 
+async def _refresh_keyboard(update, u):
+    """বটের কীবোর্ডের চেহারা বদলালে ইউজারের পুরোনো কীবোর্ড একবার নতুন করে পাঠিয়ে দেয়।"""
+    msg = update.message
+    chat = getattr(update, "effective_chat", None)
+    if not msg or (chat and chat.type != "private") or kb_current(u.id):
+        return
+    mark_kb(u.id)
+    t = asyncio.create_task(_bg_push(f"kb {u.id}"))
+    _TASKS.add(t)
+    t.add_done_callback(_TASKS.discard)
+    if (msg.text or "").startswith("/start"):            # /start নিজেই কীবোর্ড পাঠায়
+        return
+    try:
+        await msg.reply_text("⌨️ মেনু আপডেট হয়েছে ✨", reply_markup=main_kb(u.id))
+    except Exception:
+        pass
+
+
 async def guard(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """প্রতিটা আপডেটে আগে চলে: সদস্য নথিভুক্ত করে, ব্লক করা হলে থামিয়ে দেয়।"""
     u = update.effective_user
@@ -2240,6 +2404,7 @@ async def guard(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _TASKS.add(t)
         t.add_done_callback(_TASKS.discard)
     if u.id == ADMIN_ID or not is_blocked(u.id):
+        await _refresh_keyboard(update, u)
         return
     if update.callback_query:
         await update.callback_query.answer("⛔ আপনাকে ব্লক করা হয়েছে।", show_alert=True)
@@ -2397,63 +2562,4 @@ def main():
 
     # অ্যাডমিন (সব কাজ /admin প্যানেলের বাটনে; টাইপ করেও চলে)
     for name, fn in (("admin", admin_panel), ("about", admin_panel), ("adduser", cmd_add),
-                     ("removeuser", cmd_remove), ("users", users_cmd), ("grant", grant_cmd),
-                     ("revoke", cmd_suspend), ("restore", cmd_restore), ("block", cmd_block),
-                     ("unblock", cmd_unblock), ("testchannel", testchannel), ("stop", stop),
-                     ("prices", prices_cmd), ("setrate", setrate_cmd), ("setprice", setprice_cmd)):
-        app.add_handler(CommandHandler(name, fn))
-    app.add_handler(CallbackQueryHandler(admin_cb, pattern=r"^a:"))
-    app.add_handler(CallbackQueryHandler(approve_cb, pattern=r"^ap:"))
-    app.add_handler(CallbackQueryHandler(reject_cb, pattern=r"^rj:"))
-
-    # সবার জন্য ও পেমেন্ট
-    for name, fn in (("myid", myid), ("status", status), ("premium", premium), ("links", links_cmd)):
-        app.add_handler(CommandHandler(name, fn))
-    app.add_handler(CallbackQueryHandler(tb_cb, pattern=r"^tb:"))
-    app.add_handler(CallbackQueryHandler(free_cb, pattern=r"^free$"))
-    app.add_handler(CallbackQueryHandler(plan_cb, pattern=r"^plan:"))
-    app.add_handler(CallbackQueryHandler(star_cb, pattern=r"^star:"))
-    app.add_handler(CallbackQueryHandler(pay_cb, pattern=r"^pay:"))
-    app.add_handler(CallbackQueryHandler(delete_cb, pattern=r"^del:"))
-    app.add_handler(PreCheckoutQueryHandler(precheckout))
-    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, paid))
-
-    conv = ConversationHandler(
-        entry_points=[
-            menu, cbm,
-            CommandHandler("start", start),
-            CommandHandler("addlink", add_start),
-            CommandHandler("bulk", bulk_start),
-            MessageHandler(photo, got_photo),
-        ],
-        states={
-            WAIT_PHOTO: [menu, cbm, MessageHandler(photo, got_photo)],
-            WAIT_TITLE: [menu, cbm,
-                         CallbackQueryHandler(skip_cb, pattern=r"^skip$"),
-                         MessageHandler(text, got_title),
-                         MessageHandler(photo, got_photo)],
-            WAIT_LINK: [menu, cbm,
-                        CallbackQueryHandler(pick, pattern=r"^pick:"),
-                        MessageHandler(text, got_link),
-                        MessageHandler(photo, got_photo)],
-            ADD_TITLE: [menu, cbm, MessageHandler(text, add_title)],
-            ADD_URL: [menu, cbm, MessageHandler(text, add_url)],
-            BULK: [menu, cbm, CallbackQueryHandler(bulk_cb, pattern=r"^bk:"),
-                   MessageHandler(photo, bulk_photo), MessageHandler(text, bulk_text)],
-        },
-        fallbacks=[
-            CommandHandler("cancel", cancel),
-            CommandHandler("addlink", add_start),
-            CommandHandler("bulk", bulk_start),
-            CommandHandler("start", start),
-        ],
-    )
-    app.add_handler(conv)
-    app.add_handler(CommandHandler("cancel", cancel))     # কথোপকথনের বাইরেও কাজ করবে
-    app.add_handler(MessageHandler(text, proof_text))      # পেমেন্টের TrxID/Order ID লেখা
-    app.add_handler(CallbackQueryHandler(stale_btn, pattern=r"^(pick:|skip$|bk:)"))
-    app.run_polling()
-
-
-if __name__ == "__main__":
-    main()
+                     ("removeuser", cmd_remove), ("users", users_cmd), ("grant
