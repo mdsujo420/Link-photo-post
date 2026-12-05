@@ -64,6 +64,51 @@ for f_, init in ((LINKS_FILE, "{}"), (USAGE_FILE, "{}"), (INVOICES_FILE, '{"done
     if not f_.exists():
         f_.write_text(init, encoding="utf-8")
 
+# ---- অ্যাডমিন বদলাতে পারে এমন সেটিংস (ডলার রেট, প্যাকেজ দাম) ----
+SETTINGS_FILE = DATA / "settings.json"
+SETTINGS_DEFAULT = {"rate": DOLLAR_RATE, "p15": 1, "p30": 2, "spu": STARS_15}   # spu = ১ ডলারে কত Stars
+LIMITS = {"rate": (1, 10000), "p15": (0.1, 1000), "p30": (0.1, 1000), "spu": (1, 10000)}
+STEPS = {"rate": 1, "p15": 0.5, "p30": 0.5, "spu": 5}
+
+
+def _num(x):
+    x = round(float(x), 2)
+    return int(x) if x == int(x) else x
+
+
+def load_settings():
+    try:
+        d = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        d = {}
+    return {**SETTINGS_DEFAULT, **d}
+
+
+def apply_settings():
+    """সেটিংস অনুযায়ী ডলার রেট ও প্যাকেজের দাম/Stars আপডেট করে।"""
+    global DOLLAR_RATE
+    st = load_settings()
+    DOLLAR_RATE = float(st["rate"])
+    for days, key in ((15, "p15"), (30, "p30")):
+        price = _num(st[key])
+        PLANS[days] = (PLANS[days][0], price, max(1, int(price * float(st["spu"]) + 0.5)))
+    return st
+
+
+def set_setting(key, value):
+    lo, hi = LIMITS[key]
+    value = _num(value)
+    if not lo <= value <= hi:
+        raise ValueError(f"মান {lo} থেকে {hi}-এর মধ্যে হতে হবে")
+    st = load_settings()
+    st[key] = value
+    SETTINGS_FILE.write_text(json.dumps(st), encoding="utf-8")
+    apply_settings()
+    return value
+
+
+apply_settings()
+
 WAIT_PHOTO, WAIT_TITLE, WAIT_LINK, ADD_TITLE, ADD_URL = range(5)
 
 PAGE = """<!doctype html><html lang="bn"><head><meta charset="utf-8">
@@ -506,7 +551,7 @@ def wait_live(url, tries=36):
 
 # ================= প্ল্যান ও বাটন =================
 def bdt(days):
-    return int(round(PLANS[days][1] * DOLLAR_RATE))
+    return int(PLANS[days][1] * DOLLAR_RATE + 0.5)
 
 
 def plans_lines():
@@ -1309,9 +1354,34 @@ def panel_home():
         [IKB("👥 Users", callback_data="a:users"), IKB("📊 Stats", callback_data="a:stats")],
         [IKB("➕ Add User", callback_data="a:add"), IKB("🔎 Find User", callback_data="a:find")],
         [IKB("📢 Broadcast", callback_data="a:bc"), IKB("💳 Invoice Channel", callback_data="a:chan")],
-        [IKB("ℹ️ Help", callback_data="a:help"), IKB("🛑 Stop Bot", callback_data="a:stop")],
+        [IKB("💲 Prices", callback_data="a:prices"), IKB("ℹ️ Help", callback_data="a:help")],
+        [IKB("🛑 Stop Bot", callback_data="a:stop")],
     ])
     return "🛠 ADMIN PANEL", lines, kb
+
+
+def prices_view():
+    st = load_settings()
+    lines = [f"💵 ডলার রেট: ১ $ = ৳{_num(st['rate'])}",
+             f"💎 {h(PLANS[15][0])}: ${PLANS[15][1]} (৳{bdt(15)} · {PLANS[15][2]} ⭐)",
+             f"👑 {h(PLANS[30][0])}: ${PLANS[30][1]} (৳{bdt(30)} · {PLANS[30][2]} ⭐)",
+             f"⭐ ১ $ = {_num(st['spu'])} Stars", "",
+             "➖ ➕ চেপে বাড়ান বা কমান,", "অথবা মাঝের বাটন চেপে সংখ্যা লিখে পাঠান।",
+             "পরিবর্তন সাথে সাথে সবার জন্য কার্যকর হয়।"]
+
+    def row(key, label, val):
+        step = _num(STEPS[key])
+        return [IKB(f"➖ {step}", callback_data=f"a:pr:{key}:-{step}"),
+                IKB(f"{label} {val} ✏️", callback_data=f"a:prset:{key}"),
+                IKB(f"➕ {step}", callback_data=f"a:pr:{key}:{step}")]
+    kb = IKM([
+        row("rate", "💵 Rate ৳", _num(st["rate"])),
+        row("p15", "💎 15 Days $", PLANS[15][1]),
+        row("p30", "👑 1 Month $", PLANS[30][1]),
+        row("spu", "⭐ Stars/$", _num(st["spu"])),
+        [IKB("⬅ Panel", callback_data="a:home")],
+    ])
+    return "💲 PRICES", lines, kb
 
 
 def stats_view():
@@ -1480,6 +1550,9 @@ HELP_LINES = [
     "/restore ID — বন্ধ প্রিমিয়াম ফিরিয়ে দেওয়া",
     "/block ID — ব্লক · /unblock ID — আনব্লক",
     "/users — ইউজার তালিকা",
+    "/prices — ডলার রেট ও প্যাকেজ দাম (বাটনে বাড়ানো/কমানো)",
+    "/setrate 130 — ডলার রেট বদলানো",
+    "/setprice 15 1.5 — ১৫ দিনের দাম ($) বদলানো",
     "/testchannel — ইনভয়েস চ্যানেল পরীক্ষা",
     "/stop — বট বন্ধ",
     "",
@@ -1501,6 +1574,26 @@ async def admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await render(q, *panel_home())
     elif cmd == "stats":
         await render(q, *stats_view())
+    elif cmd == "prices":
+        ctx.user_data.pop("await_admin", None)
+        await render(q, *prices_view())
+    elif cmd == "pr":                       # ➖ ➕ বাটন
+        key, delta = p[2], float(p[3])
+        try:
+            set_setting(key, float(load_settings()[key]) + delta)
+            await asyncio.to_thread(git_push, f"settings {key}")
+        except ValueError as e:
+            await q.answer(str(e), show_alert=True)
+        except Exception:
+            pass
+        await render(q, *prices_view())
+    elif cmd == "prset":                    # সংখ্যা লিখে বসানো
+        ctx.user_data["await_admin"] = "set:" + p[2]
+        names = {"rate": "ডলার রেট (১ $ = কত টাকা)", "p15": "১৫ দিনের দাম (ডলারে)",
+                 "p30": "১ মাসের দাম (ডলারে)", "spu": "১ $-এ কত Stars"}
+        await render(q, "✏️ নতুন মান", [f"{names[p[2]]}", f"এখন: {_num(load_settings()[p[2]])}", "",
+                                        "নতুন সংখ্যাটা লিখে পাঠান 👇"],
+                     IKM([[IKB("⬅ Prices", callback_data="a:prices")]]))
     elif cmd == "users":
         await render(q, *users_view())
     elif cmd == "ls":
@@ -1591,6 +1684,20 @@ async def admin_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         res = await admin_do(ctx, "add", uid) if flag == "add" else []
         title, lines, kb = user_view(uid)
         await say(msg, title, *res, *([""] if res else []), *lines, kb=kb)
+    elif flag.startswith("set:"):
+        key = flag.split(":", 1)[1]
+        try:
+            val = set_setting(key, float(t.replace(",", ".").replace("৳", "").replace("$", "")))
+        except ValueError as e:
+            await say(msg, "⚠️ ভুল মান", h(str(e)), "আবার সংখ্যা পাঠান।")
+            raise ApplicationHandlerStop
+        ctx.user_data.pop("await_admin", None)
+        try:
+            await asyncio.to_thread(git_push, f"settings {key}")
+        except Exception:
+            pass
+        title, lines, kb = prices_view()
+        await say(msg, "✅ সেভ হয়েছে", f"নতুন মান: {val}", "", *lines, kb=kb)
     elif flag == "bc":
         ctx.user_data.pop("await_admin", None)
         ctx.user_data["bc_text"] = t
@@ -1674,6 +1781,37 @@ async def grant_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 @admin_only
+async def prices_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    title, lines, kb = prices_view()
+    await say(update.effective_message, title, *lines, kb=kb)
+
+
+@admin_only
+async def setrate_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        val = set_setting("rate", float(ctx.args[0]))
+    except (IndexError, ValueError) as e:
+        await say(update.effective_message, "ℹ️ ব্যবহার", "/setrate 130", h(str(e)) if str(e) else "")
+        return
+    await asyncio.to_thread(git_push, "settings rate")
+    await say(update.effective_message, "✅ ডলার রেট বদলেছে", f"১ $ = ৳{val}",
+              f"💎 {PLANS[15][0]}: ৳{bdt(15)} · 👑 {PLANS[30][0]}: ৳{bdt(30)}")
+
+
+@admin_only
+async def setprice_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        days = int(ctx.args[0])
+        key = {15: "p15", 30: "p30"}[days]
+        val = set_setting(key, float(ctx.args[1]))
+    except (IndexError, ValueError, KeyError) as e:
+        await say(update.effective_message, "ℹ️ ব্যবহার", "/setprice 15 1.5", "/setprice 30 3", h(str(e)) if str(e) else "")
+        return
+    await asyncio.to_thread(git_push, f"settings {key}")
+    await say(update.effective_message, "✅ দাম বদলেছে", f"{PLANS[days][0]}: ${val} (৳{bdt(days)} · {PLANS[days][2]} ⭐)")
+
+
+@admin_only
 async def users_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     title, lines, kb = users_view()
     await say(update.effective_message, title, *lines, kb=kb)
@@ -1749,7 +1887,8 @@ def main():
     for name, fn in (("admin", admin_panel), ("about", admin_panel), ("adduser", cmd_add),
                      ("removeuser", cmd_remove), ("users", users_cmd), ("grant", grant_cmd),
                      ("revoke", cmd_suspend), ("restore", cmd_restore), ("block", cmd_block),
-                     ("unblock", cmd_unblock), ("testchannel", testchannel), ("stop", stop)):
+                     ("unblock", cmd_unblock), ("testchannel", testchannel), ("stop", stop),
+                     ("prices", prices_cmd), ("setrate", setrate_cmd), ("setprice", setprice_cmd)):
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(admin_cb, pattern=r"^a:"))
     app.add_handler(CallbackQueryHandler(approve_cb, pattern=r"^ap:"))
