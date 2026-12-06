@@ -156,7 +156,7 @@ _DANGER = ("Reject", "Block", "Delete", "Clear", "Stop", "Remove", "Suspend")
 _PRIMARY = ("New Link", "Premium", "Open Link", "Bulk", "Days", "Month", "bKash", "Nagad", "Binance", "Random",
             "Prices", "Users", "Stats", "Broadcast", "Invoice", "Find", "My Links", "Custom Title", "My ID",
             "Title Bank", "Help", "Skip", "Show All", "Choose", "Shuffle", "My Plan",
-            "Headline", "Description", "Watermark", "Alias", "Blur", "Left", "Right")
+            "Headline", "Description", "Play", "Badge", "Scrubber", "Duration", "Corner", "Size", "Preview")
 _NO_STYLE_CB = ("pick:", "bk:pick:", "a:u:", "ti:p:")           # নাম-ওয়ালা বাটনে রঙ নয়
 
 
@@ -985,7 +985,9 @@ async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     pid = secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")
     try:
         f = await ctx.bot.get_file(file_id)
-        await f.download_to_drive(DOCS / "img" / f"{pid}.jpg")
+        img_path = DOCS / "img" / f"{pid}.jpg"
+        await f.download_to_drive(img_path)
+        (DOCS / "img" / f"{pid}_raw.jpg").write_bytes(img_path.read_bytes())
         await prog.update(3, "☁️ ছবির লিংক বানানো হচ্ছে...")
         await asyncio.to_thread(git_push, f"image {pid}")
     except Exception as e:
@@ -1006,89 +1008,167 @@ async def got_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return WAIT_LINK
 
 
-# ================= ধাপ ২: শিরোনাম (প্রিমিয়াম, Skip করা যায়) =================
-# ================= 🎨 Card Editor (প্রিমিয়াম: হেডলাইন, বর্ণনা, ওয়াটারমার্ক, ব্লার ফিল, লিংকের নাম) =================
+# ================= ধাপ ২: শিরোনাম ও ভিডিও ওভারলে (প্রিমিয়াম CARD EDITOR) =================
 CARD_FIELDS = {
     "title": ("✏️ Headline", "কার্ডের হেডলাইন লিখে পাঠান", 150),
     "desc": ("📝 Description", "হেডলাইনের নিচের বর্ণনাটা লিখে পাঠান", 300),
-    "mark": ("🏷 Watermark", "ওয়াটারমার্কের লেখা পাঠান (যেমন আপনার নাম বা @handle)", 24),
-    "alias": ("🔤 Alias", "লিংকের নাম পাঠান (যেমন my-offer)", 30),
+    "dur": ("⏱ Video Duration", "ভিডিওর সময়/ডিউরেশন লিখে পাঠান (যেমন: 04:18 বা 12:35)", 12),
 }
+
+PLAY_STYLES = [
+    ("dark", "⚫ Dark"),
+    ("orange", "🟠 Orange"),
+    ("red", "🔴 Red"),
+    ("light", "⚪ Light"),
+]
+PLAY_SIZES = ["S", "M", "L"]
+BADGES = ["Off", "4K HD", "LIVE", "NEW"]
 
 
 def new_card(title=None):
-    return {"title": title, "desc": None, "mark": None, "corner": "right", "blur": False,
-            "alias": None, "await": None, "msg": None}
+    return {
+        "title": title,
+        "desc": None,
+        "play": True,
+        "play_style": "dark",
+        "play_size": "M",
+        "badge": "LIVE",
+        "scrubber": True,
+        "dur": "04:18",
+        "dur_corner": "right",
+        "await": None,
+        "msg": None,
+    }
 
 
-def clean_alias(t):
-    a = re.sub(r"[^a-z0-9-]+", "-", t.strip().lower()).strip("-")[:30]
-    return a if len(a) >= 3 else None
-
-
-def alias_taken(a):
-    return (DOCS / "p" / f"{a}.html").exists()
-
-
-def fx_image(path, blur=False, mark=None, corner="right"):
-    """ব্লার ফিল (লম্বা ছবি কাটা ছাড়া কার্ডে বসানো) ও ওয়াটারমার্ক। ব্যর্থ হলে ছবি যেমন ছিল তেমনই থাকে।"""
+def _load_font(size):
+    from PIL import ImageFont
+    for p in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "arialbd.ttf",
+    ):
+        try:
+            return ImageFont.truetype(p, size)
+        except Exception:
+            continue
     try:
-        from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
+        return ImageFont.load_default(size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def render_card_overlays(src_path, dst_path, c):
+    """ছবির ওপর Play Button, Top-Left Broadcast Badge, Player Scrubber Bar ও Video Duration আঁকে।"""
+    try:
+        from PIL import Image, ImageDraw
     except Exception:
         return False
     try:
-        im = Image.open(path).convert("RGB")
-        W, H = 1200, 630
-        if blur:
-            iw, ih = im.size
-            if abs(iw / ih - W / H) > 0.12:               # প্রায় ১.৯১:১ হলে দরকার নেই
-                sc = max(W / iw, H / ih)
-                bg = im.resize((int(iw * sc) + 1, int(ih * sc) + 1))
-                l, t = (bg.width - W) // 2, (bg.height - H) // 2
-                bg = bg.crop((l, t, l + W, t + H)).filter(ImageFilter.GaussianBlur(28))
-                bg = ImageEnhance.Brightness(bg).enhance(0.65)
-                fg = im.copy()
-                fg.thumbnail((W, H))
-                bg.paste(fg, ((W - fg.width) // 2, (H - fg.height) // 2))
-                im = bg
-        if mark:
-            ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
-            d = ImageDraw.Draw(ov)
-            size = max(18, im.width // 26)
-            font = None
-            for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf",
-                      "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", "arialbd.ttf"):
-                try:
-                    font = ImageFont.truetype(p, size)
-                    break
-                except Exception:
-                    continue
-            if font is None:
-                try:
-                    font = ImageFont.load_default(size)
-                except TypeError:
-                    font = ImageFont.load_default()
-            text = mark[:24]
-            l, t, r, b = d.textbbox((0, 0), text, font=font)
-            tw, th, pad = r - l, b - t, max(8, size // 2)
-            x = pad if corner == "left" else im.width - (tw + 2 * pad) - pad
-            y = pad
-            d.rounded_rectangle((x, y, x + tw + 2 * pad, y + th + 2 * pad), radius=pad, fill=(0, 0, 0, 150))
-            d.text((x + pad - l, y + pad - t), text, font=font, fill=(255, 255, 255, 255))
-            im = Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB")
-        im.save(path, "JPEG", quality=88)
+        im = Image.open(src_path).convert("RGBA")
+        W, H = im.size
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(ov)
+
+        # 1. Top-Left Broadcast Badge (Off / 4K HD / LIVE / NEW)
+        badge = c.get("badge") or "Off"
+        if badge != "Off":
+            b_size = max(16, min(W, H) // 24)
+            font = _load_font(b_size)
+            label = f"● {badge}" if badge == "LIVE" else badge
+            l, t, r, b = d.textbbox((0, 0), label, font=font)
+            tw, th = r - l, b - t
+            pad_x, pad_y = max(10, b_size // 2), max(6, b_size // 3)
+            bx, by = max(14, W // 35), max(14, H // 35)
+            bg_col = (220, 38, 38, 235) if badge == "LIVE" else (
+                (234, 88, 12, 235) if badge == "NEW" else (17, 24, 39, 225)
+            )
+            d.rounded_rectangle(
+                (bx, by, bx + tw + 2 * pad_x, by + th + 2 * pad_y),
+                radius=max(6, b_size // 3),
+                fill=bg_col,
+            )
+            d.text((bx + pad_x - l, by + pad_y - t), label, font=font, fill=(255, 255, 255, 255))
+
+        # 2. Center Play Button (Dark / Orange / Red / Light + Size S / M / L)
+        if c.get("play", True):
+            sz_map = {"S": 0.13, "M": 0.17, "L": 0.22}
+            mult = sz_map.get(c.get("play_size", "M"), 0.17)
+            rad = max(24, int(min(W, H) * mult * 0.5))
+            cx, cy = W // 2, H // 2
+            st = c.get("play_style", "dark")
+            if st == "orange":
+                fill_c, ring_c, tri_c = (234, 88, 12, 235), (255, 255, 255, 230), (255, 255, 255, 255)
+            elif st == "red":
+                fill_c, ring_c, tri_c = (220, 38, 38, 235), (255, 255, 255, 230), (255, 255, 255, 255)
+            elif st == "light":
+                fill_c, ring_c, tri_c = (255, 255, 255, 235), (17, 24, 39, 180), (17, 24, 39, 255)
+            else:  # dark
+                fill_c, ring_c, tri_c = (15, 23, 42, 215), (255, 255, 255, 235), (255, 255, 255, 255)
+
+            d.ellipse((cx - rad - 3, cy - rad - 1, cx + rad + 3, cy + rad + 5), fill=(0, 0, 0, 90))
+            d.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=fill_c, outline=ring_c, width=max(2, rad // 14))
+            t_r = int(rad * 0.44)
+            ox = int(rad * 0.08)
+            pts = [
+                (cx - int(t_r * 0.7) + ox, cy - t_r),
+                (cx - int(t_r * 0.7) + ox, cy + t_r),
+                (cx + t_r + ox, cy),
+            ]
+            d.polygon(pts, fill=tri_c)
+
+        # 3. Bottom Scrubber Bar (Red/coral timeline bar)
+        scrubber_on = c.get("scrubber", True)
+        bar_h = max(5, H // 95)
+        if scrubber_on:
+            grad_h = max(36, H // 7)
+            for gy in range(grad_h):
+                alpha = int(145 * (gy / grad_h))
+                d.line([(0, H - grad_h + gy), (W, H - grad_h + gy)], fill=(0, 0, 0, alpha))
+            y0 = H - bar_h
+            d.rectangle((0, y0, W, H), fill=(255, 255, 255, 95))
+            prog_w = int(W * 0.36)
+            d.rectangle((0, y0, prog_w, H), fill=(239, 68, 68, 250))
+            knob_r = max(6, bar_h + 2)
+            d.ellipse((prog_w - knob_r, y0 + bar_h // 2 - knob_r, prog_w + knob_r, y0 + bar_h // 2 + knob_r),
+                      fill=(239, 68, 68, 255), outline=(255, 255, 255, 255), width=2)
+
+        # 4. Timestamp / Video Duration Badge (Bottom Left or Right)
+        dur = (c.get("dur") or "").strip()
+        if dur:
+            d_size = max(15, min(W, H) // 26)
+            font = _load_font(d_size)
+            l, t, r, b = d.textbbox((0, 0), dur, font=font)
+            tw, th = r - l, b - t
+            pad_x, pad_y = max(8, d_size // 2), max(4, d_size // 4)
+            margin_x = max(14, W // 35)
+            margin_y = (bar_h + max(10, H // 45)) if scrubber_on else max(14, H // 35)
+            box_w, box_h = tw + 2 * pad_x, th + 2 * pad_y
+            dx = margin_x if c.get("dur_corner", "right") == "left" else (W - box_w - margin_x)
+            dy = H - box_h - margin_y
+            d.rounded_rectangle((dx, dy, dx + box_w, dy + box_h), radius=max(5, d_size // 4), fill=(0, 0, 0, 210))
+            d.text((dx + pad_x - l, dy + pad_y - t), dur, font=font, fill=(255, 255, 255, 255))
+
+        out = Image.alpha_composite(im, ov).convert("RGB")
+        out.save(dst_path, "JPEG", quality=90)
         return True
     except Exception:
         return False
 
 
 def card_kb(uid, c):
+    st_label = dict(PLAY_STYLES).get(c["play_style"], "⚫ Dark")
     rows = [
         [IKB("✏️ Headline", callback_data="cd:title"), IKB("📝 Description", callback_data="cd:desc")],
-        [IKB("🏷 Watermark", callback_data="cd:mark"),
-         IKB("📍 Left" if c["corner"] == "left" else "📍 Right", callback_data="cd:corner")],
-        [IKB("🌫 Blur Fill: ON" if c["blur"] else "🌫 Blur Fill: OFF", callback_data="cd:blur"),
-         IKB("🔤 Alias", callback_data="cd:alias")],
+        [IKB(f"▶️ Play: {'ON' if c['play'] else 'OFF'}", callback_data="cd:play"),
+         IKB(f"🎨 {st_label}", callback_data="cd:pstyle"),
+         IKB(f"📐 Size: {c['play_size']}", callback_data="cd:psize")],
+        [IKB(f"🏷 Badge: {c['badge']}", callback_data="cd:badge"),
+         IKB(f"📊 Scrubber: {'ON' if c['scrubber'] else 'OFF'}", callback_data="cd:scrub")],
+        [IKB(f"⏱ Duration: {c['dur'] or 'Off'}", callback_data="cd:dur"),
+         IKB(f"📍 Corner: {c['dur_corner'].title()}", callback_data="cd:corner")],
+        [IKB("👁 Live Share Preview", callback_data="cd:preview")],
     ]
     if load_titles(uid):
         rows.append([IKB("🔀 Random Headline", callback_data="cd:rand"), IKB("🗂 Choose", callback_data="ti:choose")])
@@ -1101,12 +1181,17 @@ def card_kb(uid, c):
 def card_view(uid, c):
     t = c["title"] or ""
     head = h(t.splitlines()[0][:150]) if t else "Watch Now <i>(ডিফল্ট)</i>"
-    lines = [f"✏️ <b>Headline:</b> {head}  <i>({len(t)}/150)</i>",
-             f"📝 <b>Description:</b> {h(c['desc'][:90]) if c['desc'] else '—'}  <i>({len(c['desc'] or '')}/300)</i>",
-             f"🏷 <b>Watermark:</b> {h(c['mark']) if c['mark'] else '—'}  📍 {c['corner'].title()}",
-             f"🌫 <b>Blur Fill:</b> {'ON ✅' if c['blur'] else 'OFF'}",
-             f"🔤 <b>Alias:</b> {code(c['alias']) if c['alias'] else '— (অটো)'}",
-             "", "বাটন চেপে লিখুন, শেষে ▶ Continue চাপুন 👇"]
+    st_label = dict(PLAY_STYLES).get(c["play_style"], "⚫ Dark")
+    play_txt = f"ON ✅ ({st_label} · {c['play_size']})" if c["play"] else "OFF"
+    lines = [
+        f"✏️ <b>Headline:</b> {head}  <i>({len(t)}/150)</i>",
+        f"📝 <b>Description:</b> {h(c['desc'][:90]) if c['desc'] else '—'}  <i>({len(c['desc'] or '')}/300)</i>",
+        f"▶️ <b>Play Button:</b> {play_txt}",
+        f"🏷 <b>Broadcast Badge:</b> {h(c['badge'])}   📊 <b>Scrubber:</b> {'ON ✅' if c['scrubber'] else 'OFF'}",
+        f"⏱ <b>Duration:</b> {h(c['dur']) if c['dur'] else 'OFF'}   📍 <b>Corner:</b> {c['dur_corner'].title()}",
+        "",
+        "বাটন চেপে সেট করুন, প্রিভিউ দেখতে 👁 চাপুন, শেষে ▶ Continue চাপুন 👇",
+    ]
     return "🎨 CARD EDITOR", lines, card_kb(uid, c)
 
 
@@ -1134,8 +1219,7 @@ async def card_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         label, ask, n = CARD_FIELDS[act]
         c["await"] = act
         await q.answer("✍️ লিখে পাঠান")
-        extra = ["ইংরেজি অক্ষর ও সংখ্যা ভালো দেখায়।"] if act == "mark" else (
-            [f"লিংক হবে: .../p/<b>my-offer</b>.html"] if act == "alias" else [])
+        extra = ["যেমন: 04:18 বা 1:05:20 (বন্ধ করতে - লিখুন)"] if act == "dur" else []
         await say(q.message, label, f"<b>{ask}</b>", f"(সর্বোচ্চ {n} অক্ষর)", *extra, "মুছতে শুধু - (ড্যাশ) লিখুন।",
                   kb=IKM([[IKB("⬅ Back", callback_data="cd:back")]]))
         return WAIT_TITLE
@@ -1151,12 +1235,54 @@ async def card_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await _clear_kb(q.message)
         await ask_link(q.message, uid)
         return WAIT_LINK
-    if act == "corner":
-        c["corner"] = "left" if c["corner"] == "right" else "right"
-        await q.answer("📍 " + c["corner"].title())
-    elif act == "blur":
-        c["blur"] = not c["blur"]
-        await q.answer("🌫 Blur Fill " + ("ON" if c["blur"] else "OFF"))
+    if act == "play":
+        c["play"] = not c["play"]
+        await q.answer("▶️ Play Button " + ("ON" if c["play"] else "OFF"))
+    elif act == "pstyle":
+        keys = [k for k, _ in PLAY_STYLES]
+        idx = (keys.index(c["play_style"]) + 1) % len(keys) if c["play_style"] in keys else 0
+        c["play_style"] = keys[idx]
+        await q.answer("🎨 " + dict(PLAY_STYLES)[c["play_style"]])
+    elif act == "psize":
+        idx = (PLAY_SIZES.index(c["play_size"]) + 1) % len(PLAY_SIZES) if c["play_size"] in PLAY_SIZES else 1
+        c["play_size"] = PLAY_SIZES[idx]
+        await q.answer("📐 Size: " + c["play_size"])
+    elif act == "badge":
+        idx = (BADGES.index(c["badge"]) + 1) % len(BADGES) if c["badge"] in BADGES else 0
+        c["badge"] = BADGES[idx]
+        await q.answer("🏷 Badge: " + c["badge"])
+    elif act == "scrub":
+        c["scrubber"] = not c["scrubber"]
+        await q.answer("📊 Scrubber Bar " + ("ON" if c["scrubber"] else "OFF"))
+    elif act == "corner":
+        c["dur_corner"] = "left" if c["dur_corner"] == "right" else "right"
+        await q.answer("📍 Badge Corner: " + c["dur_corner"].title())
+    elif act == "preview":
+        pid = ctx.user_data.get("pid")
+        raw_p = DOCS / "img" / f"{pid}_raw.jpg"
+        main_p = DOCS / "img" / f"{pid}.jpg"
+        if not raw_p.exists() and main_p.exists():
+            raw_p.write_bytes(main_p.read_bytes())
+        if not raw_p.exists():
+            await q.answer("⚠️ ছবি পাওয়া যায়নি", show_alert=True)
+            return WAIT_TITLE
+        await q.answer("👁 প্রিভিউ তৈরি হচ্ছে...")
+        prev_p = DOCS / "img" / f"{pid}_prev.jpg"
+        await asyncio.to_thread(render_card_overlays, raw_p, prev_p, c)
+        t_head = (c["title"] or "Watch Now").splitlines()[0][:150]
+        t_desc = c["desc"] or ""
+        cap = f"👁 <b>LIVE SHARE PREVIEW</b>\n\n<b>{h(t_head)}</b>" + (f"\n{h(t_desc)}" if t_desc else "")
+        try:
+            with open(prev_p, "rb") as fp:
+                await q.message.reply_photo(fp, caption=cap[:1024], parse_mode="HTML")
+        except Exception as e:
+            await say(q.message, "⚠️ প্রিভিউ এরর", h(str(e)[:150]))
+        finally:
+            try:
+                prev_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return WAIT_TITLE
     elif act == "reset":
         ctx.user_data["card"] = c = new_card()
         await q.answer("↺ সব রিসেট")
@@ -1180,20 +1306,10 @@ async def card_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not c:
         return WAIT_PHOTO
     t = (m.text or "").strip()
-    f = c.get("await") or "title"                 # বাটন না চেপে লিখলে হেডলাইন ধরা হয়
+    f = c.get("await") or "title"
     c["await"] = None
     if t == "-":
         val = None
-    elif f == "alias":
-        val = clean_alias(t)
-        if not val:
-            c["await"] = "alias"
-            await say(m, "⚠️ ভুল নাম", "কমপক্ষে ৩টা অক্ষর বা সংখ্যা দিন (a-z, 0-9, -)।")
-            return WAIT_TITLE
-        if alias_taken(val):
-            c["await"] = "alias"
-            await say(m, "⚠️ নামটা নেওয়া হয়ে গেছে", f"{code(val)} আগেই ব্যবহার হয়েছে, অন্য নাম দিন।")
-            return WAIT_TITLE
     else:
         val = t[:CARD_FIELDS[f][2]]
     c[f] = val
@@ -1300,8 +1416,15 @@ async def finish(msg, ctx, link):
     await prog.update(2, "🧩 ছবির সাথে জোড়া লাগানো হচ্ছে...")
     full = is_full(uid)
     card = ctx.user_data.get("card") or new_card()
-    if full and (card["blur"] or card["mark"]):
-        await asyncio.to_thread(fx_image, DOCS / "img" / f"{pid}.jpg", card["blur"], card["mark"], card["corner"])
+    raw_p = DOCS / "img" / f"{pid}_raw.jpg"
+    main_p = DOCS / "img" / f"{pid}.jpg"
+    if full:
+        src_p = raw_p if raw_p.exists() else main_p
+        await asyncio.to_thread(render_card_overlays, src_p, main_p, card)
+    try:
+        raw_p.unlink(missing_ok=True)
+    except Exception:
+        pass
     lines = (card["title"] or "").splitlines() if full else []
     title = html.escape(lines[0][:150]) if lines else "Watch Now"
     dsc_raw = (card["desc"] if full else None) or (" ".join(lines[1:]) if len(lines) > 1 else "")
@@ -1311,7 +1434,7 @@ async def finish(msg, ctx, link):
                      f'<meta name="twitter:description" content="{dsc}">')
     else:
         desc_meta = ""
-    page_id = card["alias"] if (full and card["alias"] and not alias_taken(card["alias"])) else pid
+    page_id = pid
     url = f"{BASE}/p/{page_id}.html"
     page = PAGE.format(
         title=title, desc_meta=desc_meta, page_url=url, image=f"{BASE}/img/{pid}.jpg",
